@@ -266,6 +266,30 @@ The following optional settings are supported:
 * `WALG_PFSD_SERVER_ADDR` (default: `/var/run/pfsd/` from the SDK)
 * `WALG_PFSD_TIMEOUT` (default: `5s`)
 
+For the native Go socket transport only:
+
+* `WALG_PFSD_CONNECTIONS` (default: `1`, range: `1..254`) requests a pool
+  for each PFS repository and direct PolarDB backup or restore. It does not
+  increase the number of WAL-G workers or split individual files.
+* `WALG_PFSD_HOST_ID_MIN` is the lowest ID a writer can use. If unset, writes
+  use only `WALG_PFS_HOST_ID`, even when multiple connections are requested.
+  Reserve a disjoint range per concurrent writer on the device. For example,
+  with `WALG_PFS_HOST_ID=29`, `WALG_PFSD_HOST_ID_MIN=26` and
+  `WALG_PFSD_CONNECTIONS=4`, a repository or restore uses 29, 28, 27 and 26.
+  Host ID zero is exclusive and cannot be extended into a range.
+
+When overriding `WALG_PFS_HOST_ID` from a shared configuration, also override
+`WALG_PFSD_HOST_ID_MIN` to keep each writer's range valid and disjoint.
+Waiting for a free socket respects the caller's deadline. The per-request
+`WALG_PFSD_TIMEOUT` starts once a socket is available and includes waiting
+for space in the daemon's queue.
+
+The first connection is required. If the range is too small or an additional
+mount fails, WAL-G warns and uses the connections already established.
+After an abrupt exit, a new writer may have to wait for the previous lease
+to expire. A local host-ID lock cannot detect reservations on other nodes.
+The C SDK and legacy pidfile transport do not use this pool.
+
 Connection failures are classified as temporary, but the process-global C SDK
 cannot be safely re-entered after every failed mount. Retry by starting a fresh
 WAL-G process; PostgreSQL does this naturally for failed archive commands.

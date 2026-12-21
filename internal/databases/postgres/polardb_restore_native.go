@@ -16,7 +16,7 @@ import (
 type nativePolarDBRestoreFS struct{ client *pfsnative.Client }
 
 func openPolarDBRestoreFS(ctx context.Context, root string) (polarDBRestoreFS, error) {
-	client, root, err := openNativePFSClient(ctx, root, false)
+	client, root, err := openNativePFSClient(ctx, root, pfsnative.ReadWrite, polarBackupSource)
 	if err != nil {
 		return nil, err
 	}

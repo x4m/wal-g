@@ -53,6 +53,20 @@ compute-node files keep their normal paths; shared files are stored below
 `polar_shared_data/`. The shared `global/pg_control` is uploaded last as the
 backup sentinel.
 
+With the native socket transport, set `WALG_PFSD_CONNECTIONS` to allow multiple
+workers to issue requests concurrently (default: one). Backup readers share
+`WALG_PFS_HOST_ID`; restore writers need a [reserved host ID range](STORAGES.md#polardb-file-system).
+For example, set the host ID to 29, `WALG_PFSD_HOST_ID_MIN` to 26 and
+`WALG_PFSD_CONNECTIONS` to 4. Direct `wal-push` and `wal-fetch` use only the
+configured host ID and one connection to the shared data directory. A separate
+PFS backup repository has its own read-write pool. Without an explicit lower
+bound a writer uses only its configured host ID. If the process is killed
+during restore, a subsequent mount may have to wait for lease expiry.
+
+If the configuration file sets a range, override `WALG_PFSD_HOST_ID_MIN`
+along with `WALG_PFS_HOST_ID` when assigning a different range to a backup
+or restore. Direct WAL commands ignore the pool settings for shared data.
+
 The path excludes `pg_wal`, `pg_logindex`, and `polar_fullpage`.
 `polar_enable_switch_wal_in_backup` must be enabled in the server
 configuration so `pg_backup_stop()` does not wait for a 1 GiB segment to fill;

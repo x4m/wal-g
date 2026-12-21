@@ -9,7 +9,6 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"strconv"
 	"strings"
 
 	"github.com/wal-g/tracelog"
@@ -24,27 +23,25 @@ type nativePolarDBDirectSource struct {
 	root   string
 }
 
-func openPolarDBDirectSource(ctx context.Context, root string) (polarDBDirectSource, error) {
-	client, root, err := openNativePFSClient(ctx, root, true)
+func openPolarDBDirectSource(ctx context.Context, root string, kind polarSourceKind) (polarDBDirectSource, error) {
+	client, root, err := openNativePFSClient(ctx, root, pfsnative.ReadOnly, kind)
 	if err != nil {
 		return nil, fmt.Errorf("mount PolarDB shared data source through native Go client: %w", err)
 	}
 	return &nativePolarDBDirectSource{client: client, root: root}, nil
 }
 
-func openNativePFSClient(ctx context.Context, root string, readOnly bool) (*pfsnative.Client, string, error) {
+func openNativePFSClient(
+	ctx context.Context, root string, flags int, kind polarSourceKind,
+) (*pfsnative.Client, string, error) {
 	root = "/" + strings.TrimLeft(root, "/")
 	parts := strings.Split(strings.TrimPrefix(root, "/"), "/")
 	if len(parts) < 2 || parts[0] == "" {
 		return nil, "", fmt.Errorf("%s must be /<device>/<polar-data-path>, got %q", PolarDBDirectDataPathEnv, root)
 	}
-	hostID := 1
-	if value, ok := conf.GetSetting(conf.PFSHostIDSetting); ok {
-		parsed, err := strconv.Atoi(value)
-		if err != nil || parsed < 0 {
-			return nil, "", fmt.Errorf("parse %s: expected a non-negative integer, got %q", conf.PFSHostIDSetting, value)
-		}
-		hostID = parsed
+	pool, err := conf.NativePFSDPool(conf.GetSetting, kind == polarWALSource)
+	if err != nil {
+		return nil, "", err
 	}
 	timeout, err := conf.GetDurationSettingDefault(conf.PFSDTimeoutSetting, pfsnative.DefaultTimeout)
 	if err != nil {
@@ -53,20 +50,17 @@ func openNativePFSClient(ctx context.Context, root string, readOnly bool) (*pfsn
 	if timeout <= 0 {
 		return nil, "", fmt.Errorf("%s must be positive, got %s", conf.PFSDTimeoutSetting, timeout)
 	}
-	flags := pfsnative.ReadWrite
-	if readOnly {
-		flags = pfsnative.ReadOnly
-	}
-	mountCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
 	cluster, _ := conf.GetSetting(conf.PFSClusterSetting)
-	client, err := pfsnative.Mount(mountCtx, pfsnative.Config{
-		ServerDir: polarDBPFSDServerDir(parts[0]),
-		Cluster:   cluster,
-		PBD:       parts[0],
-		HostID:    hostID,
-		Flags:     flags,
-		Timeout:   timeout,
+	client, err := pfsnative.Mount(ctx, pfsnative.Config{
+		ServerDir:   polarDBPFSDServerDir(parts[0]),
+		Cluster:     cluster,
+		PBD:         parts[0],
+		HostID:      pool.HostID,
+		HostIDMin:   pool.HostIDMin,
+		Connections: pool.Connections,
+		Warnf:       conf.WarnPFSDPool,
+		Flags:       flags,
+		Timeout:     timeout,
 	})
 	if err != nil {
 		return nil, "", err
@@ -99,7 +93,7 @@ func handlePolarDBWALFetch(
 	}
 	defer utility.LoggedClose(reader, "close downloaded PolarDB WAL")
 
-	client, root, err := openNativePFSClient(ctx, root, false)
+	client, root, err := openNativePFSClient(ctx, root, pfsnative.ReadWrite, polarWALSource)
 	if err != nil {
 		return true, fmt.Errorf("mount PolarDB WAL destination through native Go client: %w", err)
 	}

@@ -5,50 +5,54 @@ package pfsnative
 import (
 	"context"
 	"fmt"
-	"strconv"
 	"strings"
 	"time"
 
+	conf "github.com/wal-g/wal-g/internal/config"
 	"github.com/wal-g/wal-g/pkg/storages/storage"
 )
 
 const (
-	clusterSetting = "WALG_PFS_CLUSTER"
-	hostIDSetting  = "WALG_PFS_HOST_ID"
-	serverSetting  = "WALG_PFSD_SERVER_ADDR"
-	timeoutSetting = "WALG_PFSD_TIMEOUT"
 	defaultCluster = "polarstore"
-	defaultHostID  = 1
 	defaultTimeout = 5 * time.Second
 	prefixURL      = "pfs://"
 )
 
-var SettingList = []string{clusterSetting, hostIDSetting, serverSetting, timeoutSetting}
+var SettingList = []string{
+	conf.PFSClusterSetting, conf.PFSHostIDSetting, conf.PFSDHostIDMinSetting, conf.PFSDConnectionsSetting,
+	conf.PFSDServerAddressSetting, conf.PFSDTimeoutSetting,
+}
 
-func ConfigureStorage(ctx context.Context, prefix string, settings map[string]string, rootWraps ...storage.WrapRootFolder) (storage.HashableStorage, error) {
+func ConfigureStorage(
+	ctx context.Context, prefix string, settings map[string]string, rootWraps ...storage.WrapRootFolder,
+) (storage.HashableStorage, error) {
 	rootPath, pbdName, err := parsePrefix(prefix)
 	if err != nil {
 		return nil, err
 	}
-	hostID := defaultHostID
-	if value := settings[hostIDSetting]; value != "" {
-		hostID, err = strconv.Atoi(value)
-		if err != nil || hostID < 0 {
-			return nil, fmt.Errorf("parse %s: expected a non-negative integer, got %q", hostIDSetting, value)
-		}
+	pool, err := conf.NativePFSDPool(func(key string) (string, bool) {
+		value, ok := settings[key]
+		return value, ok
+	}, false)
+	if err != nil {
+		return nil, err
 	}
 	timeout := defaultTimeout
-	if value := settings[timeoutSetting]; value != "" {
+	if value := settings[conf.PFSDTimeoutSetting]; value != "" {
 		timeout, err = time.ParseDuration(value)
 		if err != nil || timeout <= 0 {
-			return nil, fmt.Errorf("parse %s: expected a positive duration, got %q", timeoutSetting, value)
+			return nil, fmt.Errorf("parse %s: expected a positive duration, got %q", conf.PFSDTimeoutSetting, value)
 		}
 	}
-	cluster := settings[clusterSetting]
+	cluster := settings[conf.PFSClusterSetting]
 	if cluster == "" {
 		cluster = defaultCluster
 	}
-	return newStorage(ctx, config{RootPath: rootPath, PBDName: pbdName, Cluster: cluster, HostID: hostID, Server: settings[serverSetting], Timeout: timeout}, rootWraps...)
+	return newStorage(ctx, config{
+		RootPath: rootPath, PBDName: pbdName, Cluster: cluster,
+		HostID: pool.HostID, HostIDMin: pool.HostIDMin, Connections: pool.Connections,
+		Server: settings[conf.PFSDServerAddressSetting], Timeout: timeout,
+	}, rootWraps...)
 }
 
 func parsePrefix(prefix string) (rootPath, pbdName string, err error) {

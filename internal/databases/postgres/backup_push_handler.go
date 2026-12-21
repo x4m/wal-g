@@ -386,7 +386,7 @@ func (bh *BackupHandler) uploadBackup(ctx context.Context) internal.TarFileSets 
 	directDataPath := polarDBDirectDataPath()
 	var directSource polarDBDirectSource
 	if directDataPath != "" {
-		directSource, err = openPolarDBDirectSource(ctx, directDataPath)
+		directSource, err = openPolarDBDirectSource(ctx, directDataPath, polarBackupSource)
 		tracelog.ErrorLogger.FatalOnError(err)
 	}
 	err = filepath.Walk(bh.PgInfo.PgDataDirectory, func(path string, info os.FileInfo, walkErr error) error {
