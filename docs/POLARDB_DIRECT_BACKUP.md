@@ -201,8 +201,7 @@ temporary name, and atomically renames it into place. For example, the normal
 restore_command = 'env WALG_POLARDB_PFS_DATA_PATH=/vdb/polar/restored_shared_data WALG_PFS_CLUSTER=disk WALG_PFS_HOST_ID=3 WALG_FILE_PREFIX=/backup wal-g-pg-polardb wal-fetch %f %p'
 ```
 
-Both clients chunk large reads and writes to requests of at most 1 MiB,
-which is compatible with both the public SDK and the validated PFSD fork.
-The C SDK mount lifecycle is process-global. The native client does not use
-the SDK global state, but PFSD still permits only one live process for each
-PBD/host-ID pair.
+The C SDK uses requests up to 1 MiB and a process-global mount. The native
+client supports up to 4 MiB per RPC, capped at the largest available
+buffer class on legacy shared memory. Reserve a separate host ID for
+each concurrent writer on the same PBD.

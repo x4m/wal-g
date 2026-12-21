@@ -69,13 +69,13 @@ func TestSocketTimeoutNeverReusesInflightBuffers(t *testing.T) {
 	transport := &socketTransport{queues: [][]byte{q}, request: make([]byte, pageSize), io: make([]byte, pageSize)}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond)
 	defer cancel()
-	_, _, err := transport.execute(ctx, requestWrite, []byte("first"), 5, nil)
+	_, _, err := transport.execute(ctx, requestWrite, []byte("first"), 5, nil, nil)
 	if !errors.Is(err, context.DeadlineExceeded) || !IsAmbiguous(err) {
 		t.Fatalf("want ambiguous deadline error, got %v", err)
 	}
 	requestBefore := append([]byte(nil), transport.request...)
 	ioBefore := append([]byte(nil), transport.io...)
-	_, _, err = transport.execute(context.Background(), requestWrite, []byte("second"), 6, nil)
+	_, _, err = transport.execute(context.Background(), requestWrite, []byte("second"), 6, nil, nil)
 	if !errors.Is(err, os.ErrClosed) {
 		t.Fatalf("want unusable connection, got %v", err)
 	}
@@ -84,7 +84,7 @@ func TestSocketTimeoutNeverReusesInflightBuffers(t *testing.T) {
 	}
 	// Even a late daemon response must not make this session usable again.
 	putUint32(transport.request, socketSemOffset, 1)
-	_, _, err = transport.execute(context.Background(), requestStat, nil, 0, nil)
+	_, _, err = transport.execute(context.Background(), requestStat, nil, 0, nil, nil)
 	if !errors.Is(err, os.ErrClosed) {
 		t.Fatalf("late response revived session: %v", err)
 	}

@@ -61,8 +61,8 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
 ```
 
 `WALG_PFSD_TIMEOUT` controls mount and filesystem request timeouts. I/O
-is split into requests of at most 1 MiB for compatibility with the validated
-PFSD variants.
+is split into requests of at most 4 MiB, further limited by the largest
+available size class for legacy shared memory.
 
 PFSD permits only one live process for a PBD/host-ID pair. A PostgreSQL
 `archive_command` process therefore needs a host ID different from a

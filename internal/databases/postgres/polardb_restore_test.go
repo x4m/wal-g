@@ -30,6 +30,7 @@ type testPolarRestoreFS struct {
 	closed       bool
 	closeFileErr error
 	renameErr    error
+	recordWrites *[]int
 }
 
 func (f *testPolarRestoreFS) disk(name string) string {
@@ -49,18 +50,26 @@ func (f *testPolarRestoreFS) Create(_ context.Context, name string) (io.WriteClo
 	if err != nil {
 		return nil, err
 	}
-	return &testPolarRestoreFile{File: file, closeErr: f.closeFileErr}, nil
+	return &testPolarRestoreFile{file: file, closeErr: f.closeFileErr, sizes: f.recordWrites}, nil
 }
 func (f *testPolarRestoreFS) Open(_ context.Context, name string) (io.ReadCloser, error) {
 	return os.Open(f.disk(name))
 }
 
 type testPolarRestoreFile struct {
-	*os.File
+	file     *os.File
 	closeErr error
+	sizes    *[]int
 }
 
-func (f *testPolarRestoreFile) Close() error { return errors.Join(f.File.Close(), f.closeErr) }
+func (f *testPolarRestoreFile) Write(b []byte) (int, error) {
+	if f.sizes != nil {
+		*f.sizes = append(*f.sizes, len(b))
+	}
+	return f.file.Write(b)
+}
+
+func (f *testPolarRestoreFile) Close() error { return errors.Join(f.file.Close(), f.closeErr) }
 func (f *testPolarRestoreFS) Rename(_ context.Context, from, to string) error {
 	if f.renameErr != nil {
 		return f.renameErr
@@ -107,6 +116,69 @@ func TestPolarRestoreRoutesAndPublishesControlLast(t *testing.T) {
 	require.Equal(t, "/vdb/restore/global/pg_control", f.published[len(f.published)-1])
 	require.NoDirExists(t, filepath.Join(f.root, polarRestoreTemporaryDir))
 }
+
+// trickleReader mimics decompressing readers that return short chunks.
+type trickleReader struct {
+	data  []byte
+	chunk int
+}
+
+func (r *trickleReader) Read(p []byte) (int, error) {
+	if len(r.data) == 0 {
+		return 0, io.EOF
+	}
+	n := min(len(p), r.chunk, len(r.data))
+	n = copy(p, r.data[:n])
+	r.data = r.data[n:]
+	return n, nil
+}
+
+func TestPolarRestoreCoalescesWriteChunks(t *testing.T) {
+	p, f, _ := newTestPolarRestore(t)
+	sizes := []int{}
+	f.recordWrites = &sizes
+	total := 2*polarRestoreWriteBufferSize + 333
+	data := make([]byte, total)
+	for i := range data {
+		data[i] = byte(i)
+	}
+	header := polarTestHeader("/polar_shared_data/base/1/42", string(data))
+	require.NoError(t, p.Interpret(&trickleReader{data: data, chunk: 64 << 10}, header))
+	require.Equal(t, []int{polarRestoreWriteBufferSize, polarRestoreWriteBufferSize, 333}, sizes)
+	got, err := os.ReadFile(f.disk("/vdb/restore/base/1/42"))
+	require.NoError(t, err)
+	require.Equal(t, data, got)
+}
+
+func TestPolarRestoreReaderProgress(t *testing.T) {
+	b := make([]byte, 8)
+	stall := &trickleReader{data: []byte("x"), chunk: 0}
+	r := &polarRestoreReader{ctx: t.Context(), reader: io.MultiReader(strings.NewReader("a"), stall)}
+	n, err := r.Read(b)
+	require.ErrorIs(t, err, io.ErrNoProgress)
+	require.Equal(t, 1, n)
+	require.Equal(t, byte('a'), b[0])
+
+	r.reader = io.MultiReader(strings.NewReader("bc"), iotest.ErrReader(io.ErrUnexpectedEOF))
+	n, err = r.Read(b)
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	require.Equal(t, "bc", string(b[:n]))
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	r.ctx = ctx
+	r.reader = polarReaderFunc(func(p []byte) (int, error) {
+		cancel()
+		return copy(p, "d"), nil
+	})
+	n, err = r.Read(b)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Equal(t, "d", string(b[:n]))
+}
+
+type polarReaderFunc func([]byte) (int, error)
+
+func (f polarReaderFunc) Read(b []byte) (int, error) { return f(b) }
 
 func TestPolarRestoreRejectsUnsafeEntries(t *testing.T) {
 	for _, name := range []string{"../escape", "/polar_shared_data/../escape", "/polar_shared_data/base/../../escape", "//absolute", "bad\\name", "/polar_shared_data/.wal-g-restore/1", "/polar_shared_data/.wal-g-pg_control"} {

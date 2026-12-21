@@ -221,7 +221,9 @@ func decodeBufferMessage(b []byte) ([]bufferDesc, bool, error) {
 	return d, binary.LittleEndian.Uint32(b[12:16]) != 0, nil
 }
 
-func (t *socketTransport) execute(ctx context.Context, requestType int32, payload []byte, bufferSize int, fill func([]byte)) ([]byte, []byte, error) {
+func (t *socketTransport) execute(
+	ctx context.Context, requestType int32, payload []byte, bufferSize int, fill func([]byte), dst []byte,
+) ([]byte, []byte, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.closed {
@@ -237,11 +239,11 @@ func (t *socketTransport) execute(ctx context.Context, requestType int32, payloa
 		return nil, nil, fmt.Errorf("PFSD request payload is too large: %d bytes", bufferSize)
 	}
 	clear(t.request)
-	// Path operations consume NUL-terminated strings from the shared buffer.
-	// Clear the complete reusable mapping so a shorter request cannot retain a
-	// suffix from the preceding one.
-	clear(t.io)
 	copy(t.io, payload)
+	// Terminate paths without clearing the entire mapping on every RPC.
+	if len(payload) < len(t.io) {
+		t.io[len(payload)] = 0
+	}
 	legacy := make([]byte, requestSize)
 	putInt32(legacy, requestTypeOffset, requestType)
 	if fill != nil {
@@ -276,7 +278,7 @@ func (t *socketTransport) execute(ctx context.Context, requestType int32, payloa
 	}
 	response := make([]byte, responseSize)
 	copy(response[32:], t.request[socketResponseUnion:socketResponseUnion+socketResponseSize])
-	data := append([]byte(nil), t.io[:bufferSize]...)
+	data := copyResponsePayload(requestType, response, dst, t.io[:bufferSize])
 	return response, data, nil
 }
 

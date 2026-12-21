@@ -20,7 +20,7 @@ const (
 	DefaultServerDir = "/var/run/pfsd"
 	DefaultCluster   = "polarstore"
 	DefaultTimeout   = 5 * time.Second
-	MaxIOSize        = 1 << 20
+	MaxIOSize        = 4 << 20
 
 	ReadOnly  = 0x01 | 0x10
 	ReadWrite = 0x01 | 0x02 | 0x10
@@ -37,7 +37,6 @@ type Config struct {
 
 // Client is a native-Go PFSD transport connection.
 type Client struct {
-	mu       sync.Mutex
 	rpcMu    sync.Mutex
 	opMu     sync.RWMutex
 	pidPath  string
@@ -50,6 +49,34 @@ type Client struct {
 	closed   bool
 	timeout  time.Duration
 	socket   *socketTransport
+	rpcLimit int
+}
+
+func (c *Client) ioLimit() int {
+	if c.rpcLimit > 0 {
+		return c.rpcLimit
+	}
+	return MaxIOSize
+}
+
+// selectMapping routes each request to a sufficiently large size class.
+// Small classes for metadata must not limit file I/O on larger mappings.
+func shmIOLimit(mappings [][]byte) (int, error) {
+	var largest uint64
+	for _, mapping := range mappings {
+		h, err := decodeShmHeader(mapping)
+		if err != nil {
+			return 0, err
+		}
+		if h.UnitSize == 0 || h.UnitSize > uint64(len(mapping)) {
+			return 0, fmt.Errorf("invalid PFSD shared memory unit size %d", h.UnitSize)
+		}
+		largest = max(largest, h.UnitSize)
+	}
+	if largest == 0 {
+		return 0, errors.New("no PFSD shared memory size classes")
+	}
+	return int(min(largest, MaxIOSize)), nil
 }
 
 func Mount(ctx context.Context, cfg Config) (*Client, error) {
@@ -174,6 +201,10 @@ func Mount(ctx context.Context, cfg Config) (*Client, error) {
 		}
 		c.mappings = append(c.mappings, mapping)
 	}
+	c.rpcLimit, err = shmIOLimit(c.mappings)
+	if err != nil {
+		return nil, err
+	}
 	ok = true
 	return c, nil
 }
@@ -220,8 +251,6 @@ func (c *Client) CloseContext(ctx context.Context) error {
 }
 
 func (c *Client) close(ctx context.Context, signalUnmount, wait bool) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	if c.closed {
 		return nil
 	}

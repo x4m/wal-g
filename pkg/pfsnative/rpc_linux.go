@@ -161,7 +161,7 @@ func (c *Client) OpenFile(ctx context.Context, path string, flags int, mode uint
 		response, _, err := c.execute(ctx, requestOpen, []byte(path), len(path), func(request []byte) {
 			putInt32(request, requestPayloadOffset, int32(flags))
 			putUint32(request, requestPayloadOffset+4, mode)
-		})
+		}, nil)
 		if err != nil {
 			if flags&(syscall.O_CREAT|syscall.O_TRUNC) != 0 {
 				return nil, mutatingError("open", path, err)
@@ -202,17 +202,19 @@ func (f *File) ReadContext(ctx context.Context, b []byte) (int, error) {
 	if len(b) == 0 {
 		return 0, nil
 	}
-	if len(b) > MaxIOSize {
-		b = b[:MaxIOSize]
+	if limit := f.client.ioLimit(); len(b) > limit {
+		b = b[:limit]
 	}
 
 	for attempts := 0; attempts < 2; attempts++ {
-		response, data, err := f.client.execute(ctx, requestRead, nil, len(b), func(request []byte) {
+		// b is passed as the destination buffer so execute copies the PFSD
+		// response payload straight into it.
+		response, _, err := f.client.execute(ctx, requestRead, nil, len(b), func(request []byte) {
 			copy(request[requestCommonOffset:requestCommonOffset+len(f.common)], f.common[:])
 			putInt64(request, requestPayloadOffset, f.inode)
 			putUint64(request, requestPayloadOffset+8, uint64(len(b)))
 			putInt64(request, requestPayloadOffset+16, f.offset)
-		})
+		}, b)
 		if err != nil {
 			return 0, err
 		}
@@ -230,10 +232,9 @@ func (f *File) ReadContext(ctx context.Context, b []byte) (int, error) {
 			}
 			return 0, &RPCError{Op: "read", Path: f.path, Err: errno}
 		}
-		if n > int64(len(b)) || n > int64(len(data)) {
+		if n > int64(len(b)) {
 			return 0, errors.New("PFSD returned an invalid read length")
 		}
-		copy(b, data[:n])
 		f.offset += n
 		if n == 0 {
 			return 0, io.EOF
@@ -251,11 +252,13 @@ func (f *File) Close() error {
 }
 
 func (c *Client) call(ctx context.Context, requestType int32, payload []byte) ([]byte, error) {
-	response, _, err := c.execute(ctx, requestType, payload, len(payload), nil)
+	response, _, err := c.execute(ctx, requestType, payload, len(payload), nil, nil)
 	return response, err
 }
 
-func (c *Client) execute(ctx context.Context, requestType int32, payload []byte, bufferSize int, fill func([]byte)) ([]byte, []byte, error) {
+func (c *Client) execute(
+	ctx context.Context, requestType int32, payload []byte, bufferSize int, fill func([]byte), dst []byte,
+) ([]byte, []byte, error) {
 	if c.timeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, c.timeout)
@@ -263,23 +266,29 @@ func (c *Client) execute(ctx context.Context, requestType int32, payload []byte,
 	}
 	c.opMu.RLock()
 	defer c.opMu.RUnlock()
-	c.mu.Lock()
 	if c.closed {
-		c.mu.Unlock()
 		return nil, nil, os.ErrClosed
 	}
 	if c.socket != nil {
-		transport := c.socket
-		c.mu.Unlock()
-		return transport.execute(ctx, requestType, payload, bufferSize, fill)
+		return c.socket.execute(ctx, requestType, payload, bufferSize, fill, dst)
+	}
+	return c.executeLegacy(ctx, requestType, payload, bufferSize, fill, dst)
+}
+
+func (c *Client) executeLegacy(
+	ctx context.Context, requestType int32, payload []byte, bufferSize int, fill func([]byte), dst []byte,
+) ([]byte, []byte, error) {
+	// Paths are C strings. A path exactly as long as a size class needs
+	// the next class for its terminator. Rename already supplies two
+	// fixed-size, NUL-padded paths; write payloads are binary.
+	if len(payload) > 0 && requestType != requestWrite && requestType != requestRename {
+		bufferSize = len(payload) + 1
 	}
 	mapping, header, err := selectMapping(c.mappings, bufferSize)
 	if err != nil {
-		c.mu.Unlock()
 		return nil, nil, err
 	}
 	connectionID, mountID := c.ack.ConnectID, c.ack.MountID
-	c.mu.Unlock()
 
 	channel, channelRequestsCount, err := firstChannel(mapping, header)
 	if err != nil {
@@ -296,10 +305,10 @@ func (c *Client) execute(ctx context.Context, requestType int32, payload []byte,
 		}
 	}()
 
-	for i := range buffer {
-		buffer[i] = 0
-	}
 	copy(buffer, payload)
+	if len(payload) < len(buffer) {
+		buffer[len(payload)] = 0
+	}
 	putInt32(request, requestTypeOffset, requestType)
 	if fill != nil {
 		fill(request)
@@ -320,10 +329,35 @@ func (c *Client) execute(ctx context.Context, requestType int32, payload []byte,
 		}
 	}
 	result := append([]byte(nil), response...)
-	data := append([]byte(nil), buffer[:bufferSize]...)
+	data := copyResponsePayload(requestType, result, dst, buffer[:bufferSize])
 	releaseRequest(channel, request, slot)
 	owned = false
 	return result, data, nil
+}
+
+// Only copy bytes the daemon actually returned, before releasing the slot.
+// The callers classify negative results and reject invalid lengths.
+func copyResponsePayload(requestType int32, response, dst, src []byte) []byte {
+	if dst == nil {
+		return nil
+	}
+	var size uint64
+	switch requestType {
+	case requestRead:
+		if int32At(response, 32) != responseRead || int64At(response, 168) <= 0 {
+			return nil
+		}
+		size = uint64At(response, 168)
+	case requestReadDir:
+		if int32At(response, 32) != responseReadDir || int32At(response, 160) != 0 {
+			return nil
+		}
+		size = uint64At(response, 184)
+	}
+	if size > uint64(len(src)) || size > uint64(len(dst)) {
+		return nil
+	}
+	return dst[:copy(dst, src[:size])]
 }
 
 func selectMapping(mappings [][]byte, payloadLen int) ([]byte, shmHeader, error) {
