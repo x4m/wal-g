@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -21,6 +22,8 @@ const (
 	DefaultCluster   = "polarstore"
 	DefaultTimeout   = 5 * time.Second
 	MaxIOSize        = 4 << 20
+	MaxHostID        = 254
+	MaxConnections   = MaxHostID
 
 	ReadOnly  = 0x01 | 0x10
 	ReadWrite = 0x01 | 0x02 | 0x10
@@ -33,6 +36,10 @@ type Config struct {
 	HostID    int
 	Flags     int
 	Timeout   time.Duration
+
+	HostIDMin   int                  // Lowest reserved RW host ID. Zero reserves only HostID.
+	Connections int                  // Requested socket pool size. Defaults to 1.
+	Warnf       func(string, ...any) // Optional notification of a reduced pool.
 }
 
 // Client is a native-Go PFSD transport connection.
@@ -48,7 +55,10 @@ type Client struct {
 	mappings [][]byte
 	closed   bool
 	timeout  time.Duration
-	socket   *socketTransport
+	sockets  []*socketTransport
+	rwPool   bool
+	idle     chan *socketTransport
+	healthy  atomic.Int32
 	rpcLimit int
 }
 
@@ -92,10 +102,11 @@ func Mount(ctx context.Context, cfg Config) (*Client, error) {
 	if cfg.Timeout <= 0 {
 		cfg.Timeout = DefaultTimeout
 	}
-	ctx, cancel := context.WithTimeout(ctx, cfg.Timeout)
-	defer cancel()
-	if cfg.HostID < 0 || cfg.HostID > int(^uint32(0)>>1) {
-		return nil, fmt.Errorf("PFSD host ID is out of range: %d", cfg.HostID)
+	if cfg.HostID < 0 || cfg.HostID > MaxHostID {
+		return nil, fmt.Errorf("PFSD host ID is out of range (max %d): %d", MaxHostID, cfg.HostID)
+	}
+	if cfg.HostIDMin > 0 && cfg.HostIDMin > cfg.HostID {
+		return nil, fmt.Errorf("PFSD host ID minimum %d is above the host ID %d", cfg.HostIDMin, cfg.HostID)
 	}
 	if _, err := encodeMountRequest(mountRequest{Cluster: cfg.Cluster, PBD: cfg.PBD}); err != nil {
 		return nil, err
@@ -117,6 +128,8 @@ func Mount(ctx context.Context, cfg Config) (*Client, error) {
 		}
 	}
 
+	ctx, cancel := context.WithTimeout(ctx, cfg.Timeout)
+	defer cancel()
 	c := &Client{
 		pidPath: filepath.Join(cfg.ServerDir, fmt.Sprintf("%d.pid", os.Getpid())),
 		pbdRoot: "/" + cfg.PBD,
@@ -229,14 +242,17 @@ func (e *DaemonError) Unwrap() error {
 }
 
 func (c *Client) ConnectionID() int32 {
-	if c.socket != nil {
-		return int32(c.socket.connectionID)
+	if len(c.sockets) > 0 {
+		return int32(c.sockets[0].connectionID)
 	}
 	return c.ack.ConnectID
 }
 func (c *Client) MountID() int32 { return c.ack.MountID }
 
 func (c *Client) Close() error {
+	if c.rwPool {
+		return c.CloseContext(context.Background())
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	return c.CloseContext(ctx)
@@ -256,10 +272,8 @@ func (c *Client) close(ctx context.Context, signalUnmount, wait bool) error {
 	}
 	c.closed = true
 	defer c.closeMountLocks()
-	if c.socket != nil {
-		err := c.socket.close()
-		c.socket = nil
-		return err
+	if len(c.sockets) > 0 {
+		return c.closeSockets(ctx)
 	}
 
 	var errs []error
@@ -343,22 +357,33 @@ func (c *Client) acquireMountLocksAt(ctx context.Context, lockPath string, hostI
 		return fmt.Errorf("open PFSD host-ID lock %q: %w", lockPath, err)
 	}
 	c.hostLock = host
-	length := int64(1024)
 	if hostID == 0 {
-		// The exclusive host-zero lock covers metadata too. OFD locks on
-		// separate descriptors conflict even within this process.
+		// The exclusive host-zero lock covers metadata too.
 		_ = c.metaLock.Close()
 		c.metaLock = nil
+	}
+	if err = c.setHostLock(hostID, unix.F_WRLCK); err != nil {
+		c.closeMountLocks()
+		return err
+	}
+	return nil
+}
+
+// One open file description owns all host ranges for this client. Closing
+// the metadata descriptor does not release any of these reservations.
+func (c *Client) setHostLock(hostID int, typ int16) error {
+	length := int64(1024)
+	if hostID == 0 {
 		length = 0
 	}
-	// OFD locks survive closing another descriptor for the same inode and
-	// prevent two clients in this process from claiming the same host ID.
-	err = unix.FcntlFlock(host.Fd(), unix.F_OFD_SETLK, &unix.Flock_t{
-		Type: unix.F_WRLCK, Whence: io.SeekStart, Start: int64(hostID) * 1024, Len: length,
+	err := unix.FcntlFlock(c.hostLock.Fd(), unix.F_OFD_SETLK, &unix.Flock_t{
+		Type: typ, Whence: io.SeekStart, Start: int64(hostID) * 1024, Len: length,
 	})
+	if errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EACCES) {
+		return fmt.Errorf("PFSD host ID %d is already in use locally: %w", hostID, err)
+	}
 	if err != nil {
-		c.closeMountLocks()
-		return fmt.Errorf("lock PFSD host ID %d: %w", hostID, err)
+		return fmt.Errorf("update PFSD host ID %d lock: %w", hostID, err)
 	}
 	return nil
 }

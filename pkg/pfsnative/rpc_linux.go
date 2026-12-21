@@ -259,18 +259,29 @@ func (c *Client) call(ctx context.Context, requestType int32, payload []byte) ([
 func (c *Client) execute(
 	ctx context.Context, requestType int32, payload []byte, bufferSize int, fill func([]byte), dst []byte,
 ) ([]byte, []byte, error) {
-	if c.timeout > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, c.timeout)
-		defer cancel()
-	}
 	c.opMu.RLock()
 	defer c.opMu.RUnlock()
 	if c.closed {
 		return nil, nil, os.ErrClosed
 	}
-	if c.socket != nil {
-		return c.socket.execute(ctx, requestType, payload, bufferSize, fill, dst)
+	// Only the caller's deadline limits waiting behind other workers.
+	// Start the per-RPC budget when we have exclusive use of a socket.
+	var socket *socketTransport
+	if c.idle != nil {
+		var err error
+		socket, err = c.acquireSocket(ctx)
+		if err != nil {
+			return nil, nil, err
+		}
+		defer c.releaseSocket(socket)
+	}
+	if c.timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, c.timeout)
+		defer cancel()
+	}
+	if socket != nil {
+		return socket.execute(ctx, requestType, payload, bufferSize, fill, dst)
 	}
 	return c.executeLegacy(ctx, requestType, payload, bufferSize, fill, dst)
 }
@@ -324,7 +335,7 @@ func (c *Client) executeLegacy(
 		case <-ctx.Done():
 			markRequestZombie(request)
 			owned = false
-			return nil, nil, fmt.Errorf("wait for PFSD response: %w", ctx.Err())
+			return nil, nil, &RPCError{Op: "wait for response", Err: ctx.Err(), Ambiguous: true}
 		case <-ticker.C:
 		}
 	}

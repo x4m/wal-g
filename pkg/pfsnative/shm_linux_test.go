@@ -2,7 +2,34 @@
 
 package pfsnative
 
-import "testing"
+import (
+	"context"
+	"errors"
+	"syscall"
+	"testing"
+	"testing/synctest"
+	"time"
+)
+
+func TestLegacyWriteTimeoutAfterPublication(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// One available request slot, with no daemon to acknowledge it.
+		mapping := make([]byte, channelHeaderOffset+channelBuffers+pageSize)
+		putInt32(mapping, 12, int32(len(mapping)))
+		putUint64(mapping, 16, pageSize)
+		putInt32(mapping, 24, 1)
+		ch := mapping[channelHeaderOffset:]
+		putUint32(ch, 4, shmMagic)
+		putUint64(ch, 16, pageSize)
+		putInt32(ch, 24, 1)
+		c := &Client{timeout: time.Millisecond, mappings: [][]byte{mapping}}
+		f := &File{client: c, flags: syscall.O_WRONLY}
+		_, err := f.WriteContext(t.Context(), []byte("x"))
+		if !errors.Is(err, context.DeadlineExceeded) || !IsAmbiguous(err) {
+			t.Fatalf("want ambiguous timeout after publication, got %v", err)
+		}
+	})
+}
 
 func TestShmIOLimit(t *testing.T) {
 	class := func(size int) []byte {

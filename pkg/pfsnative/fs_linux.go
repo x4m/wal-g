@@ -25,12 +25,18 @@ type DirEntry struct {
 func (f *File) Name() string { return f.path }
 
 func (f *File) Read(b []byte) (int, error) {
+	if f.client.idle != nil {
+		return f.ReadContext(context.Background(), b)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), f.client.timeout)
 	defer cancel()
 	return f.ReadContext(ctx, b)
 }
 
 func (f *File) Write(b []byte) (int, error) {
+	if f.client.idle != nil {
+		return f.WriteContext(context.Background(), b)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), f.client.timeout)
 	defer cancel()
 	return f.WriteContext(ctx, b)
@@ -49,8 +55,12 @@ func (f *File) WriteContext(ctx context.Context, b []byte) (int, error) {
 		return 0, syscall.EBADF
 	}
 
-	f.client.rpcMu.Lock()
-	defer f.client.rpcMu.Unlock()
+	// Only the socket pool has independent connections for concurrent
+	// writers. Preserve the legacy client's write serialization.
+	if f.client.idle == nil {
+		f.client.rpcMu.Lock()
+		defer f.client.rpcMu.Unlock()
+	}
 	written := 0
 	for written < len(b) {
 		chunk := b[written:]
@@ -261,10 +271,12 @@ func responseErrno(response []byte) syscall.Errno {
 }
 
 func mutatingError(op, name string, err error) error {
+	// Both transports mark an unanswered request only after publication.
+	// A timeout waiting for a connection or a queue slot sent nothing.
 	return &RPCError{
 		Op: op, Path: name, Err: err,
 		Temporary: isTransient(err),
-		Ambiguous: true,
+		Ambiguous: IsAmbiguous(err),
 	}
 }
 

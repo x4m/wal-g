@@ -28,6 +28,30 @@ func TestMountTimesOutWithoutDaemon(t *testing.T) {
 	}
 }
 
+func mountTestPool(t *testing.T, ctx context.Context, cfg Config) *Client {
+	t.Helper()
+	for name, dst := range map[string]*int{
+		"PFSNATIVE_TEST_CONNECTIONS": &cfg.Connections, "PFSNATIVE_TEST_HOST_ID_MIN": &cfg.HostIDMin,
+	} {
+		if raw := os.Getenv(name); raw != "" {
+			n, err := strconv.Atoi(raw)
+			if err != nil || n < 1 {
+				t.Fatalf("%s must be a positive integer", name)
+			}
+			*dst = n
+		}
+	}
+	c, err := Mount(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Connections > 1 && len(c.sockets) != cfg.Connections {
+		_ = c.Close()
+		t.Fatalf("mounted %d sockets, wanted %d", len(c.sockets), cfg.Connections)
+	}
+	return c
+}
+
 func TestFilesystemIntegration(t *testing.T) {
 	root := os.Getenv("PFSNATIVE_TEST_MUTATION_ROOT")
 	if root == "" {
@@ -40,16 +64,13 @@ func TestFilesystemIntegration(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	c, err := Mount(ctx, Config{
+	c := mountTestPool(t, ctx, Config{
 		ServerDir: os.Getenv("PFSNATIVE_TEST_SERVER_DIR"),
 		Cluster:   os.Getenv("PFSNATIVE_TEST_CLUSTER"),
 		PBD:       pbd,
 		HostID:    hostID,
 		Flags:     ReadWrite,
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
 	defer c.Close()
 
 	dir := root + "/case-" + strconv.Itoa(os.Getpid())
@@ -60,7 +81,7 @@ func TestFilesystemIntegration(t *testing.T) {
 	if err = c.MkdirAll(ctx, dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	payload := bytes.Repeat([]byte("native-pfsd-go\x00"), 192*1024)
+	payload := bytes.Repeat([]byte("native-pfsd-go\x00"), 320*1024)
 	f, err := c.OpenFile(ctx, original, syscall.O_CREAT|syscall.O_TRUNC|syscall.O_WRONLY, 0o640)
 	if err != nil {
 		t.Fatal(err)
@@ -118,16 +139,13 @@ func TestMountIntegration(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	c, err := Mount(ctx, Config{
+	c := mountTestPool(t, ctx, Config{
 		ServerDir: serverDir,
 		Cluster:   os.Getenv("PFSNATIVE_TEST_CLUSTER"),
 		PBD:       pbd,
 		HostID:    hostID,
 		Flags:     ReadOnly,
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
 	t.Logf("mounted PBD %s: connection=%d mount=%d", pbd, c.ConnectionID(), c.MountID())
 	statPath := os.Getenv("PFSNATIVE_TEST_STAT_PATH")
 	if statPath == "" {
