@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	conf "github.com/wal-g/wal-g/internal/config"
 	client "github.com/wal-g/wal-g/pkg/pfsnative"
 	"github.com/wal-g/wal-g/pkg/storages/storage"
 )
@@ -23,6 +24,10 @@ type config struct {
 	HostID   int
 	Server   string
 	Timeout  time.Duration
+
+	// Pool tuning must not change the repository's cache key.
+	HostIDMin   int `json:"-"`
+	Connections int `json:"-"`
 }
 
 type Storage struct {
@@ -36,8 +41,6 @@ func newStorage(ctx context.Context, cfg config, rootWraps ...storage.WrapRootFo
 	if server == "" {
 		server = client.DefaultServerDir
 	}
-	mountCtx, cancel := context.WithTimeout(ctx, cfg.Timeout)
-	defer cancel()
 	var pfsClient *client.Client
 	var err error
 	for attempt := 0; attempt < 3; attempt++ {
@@ -45,9 +48,11 @@ func newStorage(ctx context.Context, cfg config, rootWraps ...storage.WrapRootFo
 		if !strings.HasSuffix(serverAddress, ".socket") {
 			serverAddress = path.Join(serverAddress, cfg.PBDName)
 		}
-		pfsClient, err = client.Mount(mountCtx, client.Config{
+		pfsClient, err = client.Mount(ctx, client.Config{
 			ServerDir: serverAddress, Cluster: cfg.Cluster,
-			PBD: cfg.PBDName, HostID: cfg.HostID, Flags: client.ReadWrite,
+			PBD: cfg.PBDName, Flags: client.ReadWrite, Timeout: cfg.Timeout,
+			HostID: cfg.HostID, HostIDMin: cfg.HostIDMin, Connections: cfg.Connections,
+			Warnf: conf.WarnPFSDPool,
 		})
 		if err == nil {
 			break
@@ -58,15 +63,15 @@ func newStorage(ctx context.Context, cfg config, rootWraps ...storage.WrapRootFo
 		}
 		delay := time.Duration(25*(1<<attempt)) * time.Millisecond
 		select {
-		case <-mountCtx.Done():
-			return nil, errors.Join(err, mountCtx.Err())
+		case <-ctx.Done():
+			return nil, errors.Join(err, ctx.Err())
 		case <-time.After(delay):
 		}
 	}
 	if err != nil {
 		return nil, err
 	}
-	info, err := pfsClient.Stat(mountCtx, cfg.RootPath)
+	info, err := pfsClient.Stat(ctx, cfg.RootPath)
 	if err != nil || !info.IsDir() {
 		_ = pfsClient.Close()
 		if err != nil {

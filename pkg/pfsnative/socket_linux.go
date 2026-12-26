@@ -10,7 +10,6 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -44,7 +43,6 @@ const (
 )
 
 type socketTransport struct {
-	mu           sync.Mutex
 	conn         *net.UnixConn
 	readBuf      []byte
 	queuedFDs    []int
@@ -65,28 +63,6 @@ func socketPathFor(cfg Config) string {
 	return filepath.Join("/var/run", "pfsd-"+cfg.PBD+".socket")
 }
 
-func mountSocket(ctx context.Context, cfg Config, socketPath string) (*Client, error) {
-	c := &Client{pbdRoot: "/" + cfg.PBD, timeout: cfg.Timeout}
-	if cfg.Flags&ReadWrite == ReadWrite {
-		if err := c.acquireMountLocks(ctx, cfg.PBD, cfg.HostID); err != nil {
-			return nil, err
-		}
-	}
-	t, err := newSocketTransport(ctx, cfg, socketPath)
-	if err != nil {
-		c.closeMountLocks()
-		return nil, err
-	}
-	c.socket = t
-	// Mount metadata is protected only during the handshake. Holding this
-	// lock until Close would prevent other SDK clients from mounting.
-	if c.metaLock != nil {
-		_ = c.metaLock.Close()
-		c.metaLock = nil
-	}
-	return c, nil
-}
-
 func newSocketTransport(ctx context.Context, cfg Config, socketPath string) (_ *socketTransport, retErr error) {
 	dialer := net.Dialer{}
 	raw, err := dialer.DialContext(ctx, "unix", socketPath)
@@ -94,6 +70,9 @@ func newSocketTransport(ctx context.Context, cfg Config, socketPath string) (_ *
 		return nil, fmt.Errorf("connect to PFSD socket %q: %w", socketPath, err)
 	}
 	conn := raw.(*net.UnixConn)
+	// Interrupt blocked control messages on cancellation, not only timeout.
+	stop := context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Now()) })
+	defer stop()
 	t := &socketTransport{conn: conn, requestFD: -1, ioFD: -1}
 	defer func() {
 		if retErr != nil {
@@ -107,13 +86,16 @@ func newSocketTransport(ctx context.Context, cfg Config, socketPath string) (_ *
 			return nil, fmt.Errorf("receive PFSD queues: %w", err)
 		}
 		if typ != socketRegisterQueues {
+			closeFDs(fds)
 			return nil, fmt.Errorf("unexpected PFSD handshake message %d", typ)
 		}
 		descs, last, err := decodeBufferMessage(msg)
 		if err != nil {
+			closeFDs(fds)
 			return nil, err
 		}
 		if len(descs) != len(fds) {
+			closeFDs(fds)
 			return nil, fmt.Errorf("PFSD sent %d queue descriptors and %d file descriptors", len(descs), len(fds))
 		}
 		for i, desc := range descs {
@@ -221,9 +203,10 @@ func decodeBufferMessage(b []byte) ([]bufferDesc, bool, error) {
 	return d, binary.LittleEndian.Uint32(b[12:16]) != 0, nil
 }
 
-func (t *socketTransport) execute(ctx context.Context, requestType int32, payload []byte, bufferSize int, fill func([]byte)) ([]byte, []byte, error) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
+// execute requires exclusive use of the transport until it returns.
+func (t *socketTransport) execute(
+	ctx context.Context, requestType int32, payload []byte, bufferSize int, fill func([]byte), dst []byte,
+) ([]byte, []byte, error) {
 	if t.closed {
 		return nil, nil, os.ErrClosed
 	}
@@ -237,11 +220,11 @@ func (t *socketTransport) execute(ctx context.Context, requestType int32, payloa
 		return nil, nil, fmt.Errorf("PFSD request payload is too large: %d bytes", bufferSize)
 	}
 	clear(t.request)
-	// Path operations consume NUL-terminated strings from the shared buffer.
-	// Clear the complete reusable mapping so a shorter request cannot retain a
-	// suffix from the preceding one.
-	clear(t.io)
 	copy(t.io, payload)
+	// Terminate paths without clearing the entire mapping on every RPC.
+	if len(payload) < len(t.io) {
+		t.io[len(payload)] = 0
+	}
 	legacy := make([]byte, requestSize)
 	putInt32(legacy, requestTypeOffset, requestType)
 	if fill != nil {
@@ -276,7 +259,7 @@ func (t *socketTransport) execute(ctx context.Context, requestType int32, payloa
 	}
 	response := make([]byte, responseSize)
 	copy(response[32:], t.request[socketResponseUnion:socketResponseUnion+socketResponseSize])
-	data := append([]byte(nil), t.io[:bufferSize]...)
+	data := copyResponsePayload(requestType, response, dst, t.io[:bufferSize])
 	return response, data, nil
 }
 
@@ -324,8 +307,8 @@ func enqueue(ctx context.Context, q, value []byte) error {
 
 func (t *socketTransport) readMessage(ctx context.Context) (uint32, []byte, []int, error) {
 	for len(t.readBuf) < 8 || len(t.readBuf) < int(binary.LittleEndian.Uint32(t.readBuf[4:8])) {
-		if deadline, ok := ctx.Deadline(); ok {
-			_ = t.conn.SetReadDeadline(deadline)
+		if err := ctx.Err(); err != nil {
+			return 0, nil, nil, err
 		}
 		buf := make([]byte, 64*1024)
 		oob := make([]byte, unix.CmsgSpace(253*4))
@@ -363,8 +346,8 @@ func (t *socketTransport) readMessage(ctx context.Context) (uint32, []byte, []in
 var ioEOF = errors.New("PFSD socket closed")
 
 func (t *socketTransport) writeMessage(ctx context.Context, b []byte, fds []int) error {
-	if deadline, ok := ctx.Deadline(); ok {
-		_ = t.conn.SetWriteDeadline(deadline)
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	oob := []byte(nil)
 	if len(fds) != 0 {
@@ -399,7 +382,6 @@ func createMemFD(name string, size int) (int, []byte, error) {
 
 func mapFD(fd int, size uint64) ([]byte, error) {
 	if size == 0 || size > uint64(^uint(0)>>1) {
-		_ = unix.Close(fd)
 		return nil, fmt.Errorf("invalid shared buffer size %d", size)
 	}
 	b, err := unix.Mmap(fd, 0, int(size), unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED)
@@ -419,6 +401,7 @@ func (t *socketTransport) close() error {
 	}
 	t.closed = true
 	var errs []error
+	closeFDs(t.queuedFDs)
 	if t.conn != nil {
 		errs = append(errs, t.conn.Close())
 	}

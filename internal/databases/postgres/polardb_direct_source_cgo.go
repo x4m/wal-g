@@ -26,7 +26,7 @@ type cgoPolarDBDirectSource struct {
 	root   string
 }
 
-func openPolarDBDirectSource(_ context.Context, root string) (polarDBDirectSource, error) {
+func openPolarDBDirectSource(_ context.Context, root string, _ polarSourceKind) (polarDBDirectSource, error) {
 	client, root, err := openCGOPFSClient(root, true)
 	if err != nil {
 		return nil, fmt.Errorf("mount PolarDB shared data source through C SDK: %w", err)

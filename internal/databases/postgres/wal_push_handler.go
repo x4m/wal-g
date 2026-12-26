@@ -120,7 +120,7 @@ func openWalFile(ctx context.Context, walFilePath string) (io.ReadCloser, func()
 
 	directRoot := polarDBDirectDataPath()
 	cleanPath := filepath.ToSlash(filepath.Clean(walFilePath))
-	source, err := openPolarDBDirectSource(ctx, directRoot)
+	source, err := openPolarDBDirectSource(ctx, directRoot, polarWALSource)
 	if err != nil {
 		return nil, func() {}, err
 	}

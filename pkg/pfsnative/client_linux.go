@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -20,7 +21,9 @@ const (
 	DefaultServerDir = "/var/run/pfsd"
 	DefaultCluster   = "polarstore"
 	DefaultTimeout   = 5 * time.Second
-	MaxIOSize        = 1 << 20
+	MaxIOSize        = 4 << 20
+	MaxHostID        = 254
+	MaxConnections   = MaxHostID
 
 	ReadOnly  = 0x01 | 0x10
 	ReadWrite = 0x01 | 0x02 | 0x10
@@ -33,11 +36,14 @@ type Config struct {
 	HostID    int
 	Flags     int
 	Timeout   time.Duration
+
+	HostIDMin   int                  // Lowest reserved RW host ID. Zero reserves only HostID.
+	Connections int                  // Requested socket pool size. Defaults to 1.
+	Warnf       func(string, ...any) // Optional notification of a reduced pool.
 }
 
 // Client is a native-Go PFSD transport connection.
 type Client struct {
-	mu       sync.Mutex
 	rpcMu    sync.Mutex
 	opMu     sync.RWMutex
 	pidPath  string
@@ -49,7 +55,38 @@ type Client struct {
 	mappings [][]byte
 	closed   bool
 	timeout  time.Duration
-	socket   *socketTransport
+	sockets  []*socketTransport
+	rwPool   bool
+	idle     chan *socketTransport
+	healthy  atomic.Int32
+	rpcLimit int
+}
+
+func (c *Client) ioLimit() int {
+	if c.rpcLimit > 0 {
+		return c.rpcLimit
+	}
+	return MaxIOSize
+}
+
+// selectMapping routes each request to a sufficiently large size class.
+// Small classes for metadata must not limit file I/O on larger mappings.
+func shmIOLimit(mappings [][]byte) (int, error) {
+	var largest uint64
+	for _, mapping := range mappings {
+		h, err := decodeShmHeader(mapping)
+		if err != nil {
+			return 0, err
+		}
+		if h.UnitSize == 0 || h.UnitSize > uint64(len(mapping)) {
+			return 0, fmt.Errorf("invalid PFSD shared memory unit size %d", h.UnitSize)
+		}
+		largest = max(largest, h.UnitSize)
+	}
+	if largest == 0 {
+		return 0, errors.New("no PFSD shared memory size classes")
+	}
+	return int(min(largest, MaxIOSize)), nil
 }
 
 func Mount(ctx context.Context, cfg Config) (*Client, error) {
@@ -65,10 +102,11 @@ func Mount(ctx context.Context, cfg Config) (*Client, error) {
 	if cfg.Timeout <= 0 {
 		cfg.Timeout = DefaultTimeout
 	}
-	ctx, cancel := context.WithTimeout(ctx, cfg.Timeout)
-	defer cancel()
-	if cfg.HostID < 0 || cfg.HostID > int(^uint32(0)>>1) {
-		return nil, fmt.Errorf("PFSD host ID is out of range: %d", cfg.HostID)
+	if cfg.HostID < 0 || cfg.HostID > MaxHostID {
+		return nil, fmt.Errorf("PFSD host ID is out of range (max %d): %d", MaxHostID, cfg.HostID)
+	}
+	if cfg.HostIDMin > 0 && cfg.HostIDMin > cfg.HostID {
+		return nil, fmt.Errorf("PFSD host ID minimum %d is above the host ID %d", cfg.HostIDMin, cfg.HostID)
 	}
 	if _, err := encodeMountRequest(mountRequest{Cluster: cfg.Cluster, PBD: cfg.PBD}); err != nil {
 		return nil, err
@@ -90,6 +128,8 @@ func Mount(ctx context.Context, cfg Config) (*Client, error) {
 		}
 	}
 
+	ctx, cancel := context.WithTimeout(ctx, cfg.Timeout)
+	defer cancel()
 	c := &Client{
 		pidPath: filepath.Join(cfg.ServerDir, fmt.Sprintf("%d.pid", os.Getpid())),
 		pbdRoot: "/" + cfg.PBD,
@@ -174,6 +214,10 @@ func Mount(ctx context.Context, cfg Config) (*Client, error) {
 		}
 		c.mappings = append(c.mappings, mapping)
 	}
+	c.rpcLimit, err = shmIOLimit(c.mappings)
+	if err != nil {
+		return nil, err
+	}
 	ok = true
 	return c, nil
 }
@@ -198,14 +242,17 @@ func (e *DaemonError) Unwrap() error {
 }
 
 func (c *Client) ConnectionID() int32 {
-	if c.socket != nil {
-		return int32(c.socket.connectionID)
+	if len(c.sockets) > 0 {
+		return int32(c.sockets[0].connectionID)
 	}
 	return c.ack.ConnectID
 }
 func (c *Client) MountID() int32 { return c.ack.MountID }
 
 func (c *Client) Close() error {
+	if c.rwPool {
+		return c.CloseContext(context.Background())
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	return c.CloseContext(ctx)
@@ -220,17 +267,13 @@ func (c *Client) CloseContext(ctx context.Context) error {
 }
 
 func (c *Client) close(ctx context.Context, signalUnmount, wait bool) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	if c.closed {
 		return nil
 	}
 	c.closed = true
 	defer c.closeMountLocks()
-	if c.socket != nil {
-		err := c.socket.close()
-		c.socket = nil
-		return err
+	if len(c.sockets) > 0 {
+		return c.closeSockets(ctx)
 	}
 
 	var errs []error
@@ -314,22 +357,33 @@ func (c *Client) acquireMountLocksAt(ctx context.Context, lockPath string, hostI
 		return fmt.Errorf("open PFSD host-ID lock %q: %w", lockPath, err)
 	}
 	c.hostLock = host
-	length := int64(1024)
 	if hostID == 0 {
-		// The exclusive host-zero lock covers metadata too. OFD locks on
-		// separate descriptors conflict even within this process.
+		// The exclusive host-zero lock covers metadata too.
 		_ = c.metaLock.Close()
 		c.metaLock = nil
+	}
+	if err = c.setHostLock(hostID, unix.F_WRLCK); err != nil {
+		c.closeMountLocks()
+		return err
+	}
+	return nil
+}
+
+// One open file description owns all host ranges for this client. Closing
+// the metadata descriptor does not release any of these reservations.
+func (c *Client) setHostLock(hostID int, typ int16) error {
+	length := int64(1024)
+	if hostID == 0 {
 		length = 0
 	}
-	// OFD locks survive closing another descriptor for the same inode and
-	// prevent two clients in this process from claiming the same host ID.
-	err = unix.FcntlFlock(host.Fd(), unix.F_OFD_SETLK, &unix.Flock_t{
-		Type: unix.F_WRLCK, Whence: io.SeekStart, Start: int64(hostID) * 1024, Len: length,
+	err := unix.FcntlFlock(c.hostLock.Fd(), unix.F_OFD_SETLK, &unix.Flock_t{
+		Type: typ, Whence: io.SeekStart, Start: int64(hostID) * 1024, Len: length,
 	})
+	if errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EACCES) {
+		return fmt.Errorf("PFSD host ID %d is already in use locally: %w", hostID, err)
+	}
 	if err != nil {
-		c.closeMountLocks()
-		return fmt.Errorf("lock PFSD host ID %d: %w", hostID, err)
+		return fmt.Errorf("update PFSD host ID %d lock: %w", hostID, err)
 	}
 	return nil
 }

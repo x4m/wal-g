@@ -25,12 +25,18 @@ type DirEntry struct {
 func (f *File) Name() string { return f.path }
 
 func (f *File) Read(b []byte) (int, error) {
+	if f.client.idle != nil {
+		return f.ReadContext(context.Background(), b)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), f.client.timeout)
 	defer cancel()
 	return f.ReadContext(ctx, b)
 }
 
 func (f *File) Write(b []byte) (int, error) {
+	if f.client.idle != nil {
+		return f.WriteContext(context.Background(), b)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), f.client.timeout)
 	defer cancel()
 	return f.WriteContext(ctx, b)
@@ -49,13 +55,17 @@ func (f *File) WriteContext(ctx context.Context, b []byte) (int, error) {
 		return 0, syscall.EBADF
 	}
 
-	f.client.rpcMu.Lock()
-	defer f.client.rpcMu.Unlock()
+	// Only the socket pool has independent connections for concurrent
+	// writers. Preserve the legacy client's write serialization.
+	if f.client.idle == nil {
+		f.client.rpcMu.Lock()
+		defer f.client.rpcMu.Unlock()
+	}
 	written := 0
 	for written < len(b) {
 		chunk := b[written:]
-		if len(chunk) > MaxIOSize {
-			chunk = chunk[:MaxIOSize]
+		if limit := f.client.ioLimit(); len(chunk) > limit {
+			chunk = chunk[:limit]
 		}
 		offset := f.offset
 		if f.flags&syscall.O_APPEND != 0 {
@@ -67,7 +77,7 @@ func (f *File) WriteContext(ctx context.Context, b []byte) (int, error) {
 			putInt64(request, requestPayloadOffset+8, offset)
 			putUint64(request, requestPayloadOffset+16, uint64(len(chunk)))
 			putInt32(request, requestPayloadOffset+24, int32(f.flags))
-		})
+		}, nil)
 		if err != nil {
 			return written, mutatingError("write", f.path, err)
 		}
@@ -128,7 +138,7 @@ func (c *Client) Rename(ctx context.Context, oldName, newName string) error {
 	copy(payload[maxPathLen:], newName)
 	c.rpcMu.Lock()
 	defer c.rpcMu.Unlock()
-	response, _, err := c.execute(ctx, requestRename, payload, len(payload), nil)
+	response, _, err := c.execute(ctx, requestRename, payload, len(payload), nil, nil)
 	if err != nil {
 		return mutatingError("rename", oldName+" -> "+newName, err)
 	}
@@ -173,7 +183,7 @@ func (c *Client) ReadDir(ctx context.Context, name string) ([]DirEntry, error) {
 		return nil, err
 	}
 	c.rpcMu.Lock()
-	response, _, err := c.execute(ctx, requestOpenDir, []byte(name), len(name), nil)
+	response, _, err := c.execute(ctx, requestOpenDir, []byte(name), len(name), nil, nil)
 	if err != nil {
 		c.rpcMu.Unlock()
 		return nil, err
@@ -189,12 +199,15 @@ func (c *Client) ReadDir(ctx context.Context, name string) ([]DirEntry, error) {
 	dirInode, nextInode := int64At(response, 168), int64At(response, 176)
 	var nextOffset uint64
 	var names []string
+	// Reuse a single dirent buffer across iterations to avoid
+	// per-RPC allocations when reading directory entries.
+	dirents := make([]byte, direntBufferSize)
 	for nextInode != 0 {
 		response, data, callErr := c.execute(ctx, requestReadDir, nil, direntBufferSize, func(request []byte) {
 			putInt64(request, requestPayloadOffset, dirInode)
 			putInt64(request, requestPayloadOffset+8, nextInode)
 			putUint64(request, requestPayloadOffset+16, nextOffset)
-		})
+		}, dirents)
 		if callErr != nil {
 			c.rpcMu.Unlock()
 			return nil, callErr
@@ -240,7 +253,7 @@ func (c *Client) pathMutation(ctx context.Context, op, name string, requestType,
 	}
 	c.rpcMu.Lock()
 	defer c.rpcMu.Unlock()
-	response, _, err := c.execute(ctx, requestType, []byte(name), len(name), fill)
+	response, _, err := c.execute(ctx, requestType, []byte(name), len(name), fill, nil)
 	if err != nil {
 		return mutatingError(op, name, err)
 	}
@@ -258,10 +271,12 @@ func responseErrno(response []byte) syscall.Errno {
 }
 
 func mutatingError(op, name string, err error) error {
+	// Both transports mark an unanswered request only after publication.
+	// A timeout waiting for a connection or a queue slot sent nothing.
 	return &RPCError{
 		Op: op, Path: name, Err: err,
 		Temporary: isTransient(err),
-		Ambiguous: true,
+		Ambiguous: IsAmbiguous(err),
 	}
 }
 

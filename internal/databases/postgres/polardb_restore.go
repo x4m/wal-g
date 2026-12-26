@@ -21,6 +21,9 @@ import (
 const polarRestoreTemporaryDir = ".wal-g-restore"
 const polarRestoreControl = ".wal-g-pg_control"
 
+// Coalesce short decompressor reads up to the native PFSD payload limit.
+const polarRestoreWriteBufferSize = 4 << 20
+
 // Implementations use PFSD directly; no shared files are staged on local disk.
 // The factory must check that the destination is empty before returning.
 type polarDBRestoreFS interface {
@@ -256,7 +259,10 @@ func (p *polarDBRestoreInterpreter) writeFile(name string, reader io.Reader, siz
 		return fmt.Errorf("create PolarDB restore file %q: %w", name, err)
 	}
 	// Bound memory by the number of extraction workers, not database size.
-	n, copyErr := io.CopyBuffer(file, io.LimitReader(&polarRestoreReader{ctx: p.ctx, reader: reader}, size), make([]byte, 1<<20))
+	source := io.LimitReader(&polarRestoreReader{ctx: p.ctx, reader: reader}, size)
+	// Avoid a full 4 MiB allocation for every catalog file and empty fork.
+	bufSize := min(int64(polarRestoreWriteBufferSize), max(size, 1))
+	n, copyErr := io.CopyBuffer(file, source, make([]byte, bufSize))
 	closeErr := file.Close()
 	if copyErr == nil && n != size {
 		copyErr = io.ErrUnexpectedEOF
@@ -287,10 +293,27 @@ type polarRestoreReader struct {
 }
 
 func (r *polarRestoreReader) Read(b []byte) (int, error) {
-	if err := r.ctx.Err(); err != nil {
-		return 0, err
+	const maxEmptyReads = 100 // as in bufio.Reader
+	n, empty := 0, 0
+	for n < len(b) {
+		if err := r.ctx.Err(); err != nil {
+			return n, err
+		}
+		m, err := r.reader.Read(b[n:])
+		n += m
+		if err != nil {
+			return n, err
+		}
+		if m == 0 {
+			empty++
+			if empty >= maxEmptyReads {
+				return n, io.ErrNoProgress
+			}
+		} else {
+			empty = 0
+		}
 	}
-	return r.reader.Read(b)
+	return n, nil
 }
 
 func (p *polarDBRestoreInterpreter) finish() error {

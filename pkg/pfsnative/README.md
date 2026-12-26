@@ -22,8 +22,17 @@ atomic request ownership, epochs, cancellation via `REQ_ZOMBIE`, and
 response-state polling. PFSD's own
 SDK documents the response semaphore as a CPU-usage optimization; completion
 is published through the atomic `REQ_WAIT_RELEASE` state, so the native client
-does not call into glibc to wait. Mutating calls are serialized per client;
+does not call into glibc to wait. Legacy writes are serialized per client;
 independent reads can use separate request slots concurrently.
+
+On the socket transport, `Config.Connections` defaults to one. Each RPC
+borrows one idle connection until completion. The supported protocol
+addresses files by inode and common metadata, not by a socket-local file
+descriptor. Requests on one File are serialized, but successive requests
+may use different connections. Distinct files can be written concurrently.
+Read-only connections share `HostID`; writers acquire separate host IDs
+descending to an explicitly reserved `HostIDMin`. Without that lower
+bound only `HostID` is used. A zero SDK host ID is exclusive.
 
 Mutating calls are never automatically replayed after publication. Transient
 write, rename, and directory-operation failures are marked ambiguous because
@@ -39,6 +48,8 @@ Run the real-daemon test with:
 ```sh
 PFSNATIVE_TEST_PBD=vdb \
 PFSNATIVE_TEST_HOST_ID=14 \
+PFSNATIVE_TEST_HOST_ID_MIN=11 \
+PFSNATIVE_TEST_CONNECTIONS=4 \
 PFSNATIVE_TEST_SERVER_DIR=/var/run/pfsd/vdb \
 PFSNATIVE_TEST_STAT_PATH=/vdb/wal-g-integration \
 PFSNATIVE_TEST_READ_PATH=/vdb/wal-g-integration/path/to/file \
@@ -61,8 +72,8 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
 ```
 
 `WALG_PFSD_TIMEOUT` controls mount and filesystem request timeouts. I/O
-is split into requests of at most 1 MiB for compatibility with the validated
-PFSD variants.
+is split into requests of at most 4 MiB, further limited by the largest
+available size class for legacy shared memory.
 
 PFSD permits only one live process for a PBD/host-ID pair. A PostgreSQL
 `archive_command` process therefore needs a host ID different from a
@@ -72,13 +83,20 @@ and a long-lived daemon keeps one mount across those expected failures.
 
 ## Failure handling
 
-Mount and filesystem requests honor `Config.Timeout` as well as a shorter
-caller deadline. An explicit `.socket` address never falls back to the legacy
+Mount and individual filesystem requests honor `Config.Timeout`. Waiting for
+a free connection counts against the caller's deadline, not the RPC timeout.
+The RPC timeout includes waiting for a daemon queue slot. A timeout before
+publication has a known outcome: the request was not sent. An explicit
+`.socket` address never falls back to the legacy
 pidfile transport. After a socket request times out with an unknown outcome,
-the client is unusable: close it and mount a new client. `IsAmbiguous(err)`
-identifies this case. Do not blindly retry a write or rename: it may already
+that connection is retired. Other connections can still serve requests.
+If none remain, close the client and remount. `IsAmbiguous(err)` identifies
+an unknown outcome. Do not blindly retry a write or rename: it may already
 have completed. In-flight request buffers are not reused after a timeout.
 
 Writable mounts use Linux OFD range locks, which conflict with the SDK's POSIX
 range locks and also protect distinct clients in the same Go process. The
-metadata range is released after mount; the host-ID range is held until Close.
+metadata range is released after mount; each host-ID range is held until Close.
+Secondary RW sockets are disconnected before the first socket to avoid
+transferring a live lease to a departing host. Peer EOF orders disconnects
+on the supported daemon; it does not acknowledge durable writes.

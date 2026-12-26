@@ -82,6 +82,8 @@ const (
 	PFSPrefixSetting              = "WALG_PFS_PREFIX"
 	PFSClusterSetting             = "WALG_PFS_CLUSTER"
 	PFSHostIDSetting              = "WALG_PFS_HOST_ID"
+	PFSDHostIDMinSetting          = "WALG_PFSD_HOST_ID_MIN"
+	PFSDConnectionsSetting        = "WALG_PFSD_CONNECTIONS"
 	PFSDServerAddressSetting      = "WALG_PFSD_SERVER_ADDR"
 	PFSDTimeoutSetting            = "WALG_PFSD_TIMEOUT"
 
@@ -512,6 +514,8 @@ var (
 		PFSPrefixSetting:         true,
 		PFSClusterSetting:        true,
 		PFSHostIDSetting:         true,
+		PFSDHostIDMinSetting:     true,
+		PFSDConnectionsSetting:   true,
 		PFSDServerAddressSetting: true,
 		PFSDTimeoutSetting:       true,
 

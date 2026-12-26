@@ -57,6 +57,11 @@ func TestSocketTransportStat(t *testing.T) {
 }
 
 func serveSocketStat(listener *net.UnixListener) error {
+	return serveSocket(listener, 7, ReadOnly, serveStatRPC)
+}
+
+func serveSocket(listener *net.UnixListener, host, flags int,
+	serve func(*net.UnixConn, []byte, []byte, []byte) error) error {
 	conn, err := listener.AcceptUnix()
 	if err != nil {
 		return err
@@ -79,11 +84,15 @@ func serveSocketStat(listener *net.UnixListener) error {
 	if _, _, err = conn.WriteMsgUnix(queueMsg, unix.UnixRights(queueFD), nil); err != nil {
 		return err
 	}
-	if typ, _, _, err := readTestMessage(conn); err != nil || typ != socketClientHello {
+	typ, clientHello, _, err := readTestMessage(conn)
+	if err != nil || typ != socketClientHello {
 		if err != nil {
 			return err
 		}
 		return errorsNew("missing client hello")
+	}
+	if n := len(clientHello); n < 16 || int(int32At(clientHello, n-16)) != host || int(int32At(clientHello, n-12)) != flags {
+		return errorsNew("unexpected host ID or mount flags")
 	}
 	hello := make([]byte, 24)
 	putUint32(hello, 0, socketServerHello)
@@ -125,6 +134,10 @@ func serveSocketStat(listener *net.UnixListener) error {
 		return err
 	}
 
+	return serve(conn, queue, request, ioBuf)
+}
+
+func serveStatRPC(_ *net.UnixConn, queue, request, ioBuf []byte) error {
 	deadline := time.Now().Add(3 * time.Second)
 	for atomic.LoadUint64((*uint64)(unsafe.Pointer(&queue[queueSlotsOffset+queueSlotTurnOffset]))) != 1 {
 		if time.Now().After(deadline) {

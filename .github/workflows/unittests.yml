@@ -40,3 +40,14 @@ jobs:
           USE_LZO: 1
           TEST_MODIFIER: -race
 
+      - name: Build and test native PFSD support without the C SDK
+        env:
+          CGO_ENABLED: "0"
+          GOEXPERIMENT: jsonv2
+          GOFLAGS: -mod=vendor
+        run: |
+          go build -tags pfsnative -o /dev/null ./main/pg
+          go vet -tags pfsnative ./pkg/pfsnative ./pkg/storages/pfsnative ./internal/config ./internal/databases/postgres
+          go test -v -tags pfsnative -run '^(TestNativePFSD|TestPolar)' \
+            ./internal/config ./pkg/storages/pfsnative ./internal/databases/postgres
+
