@@ -139,18 +139,23 @@ func (c *Client) releaseSocket(t *socketTransport) {
 	}
 }
 
+// ErrDisconnectTimeout is returned on its own only if every local resource
+// closed successfully but a secondary RW peer did not confirm disconnect.
+var ErrDisconnectTimeout = fmt.Errorf("waiting for secondary PFSD disconnect: %w", context.DeadlineExceeded)
+
 // The first RW mount can own the on-disk lease. Disconnect its siblings
 // first so PFSD never needs to transfer that lease to an about-to-depart
 // host. Ordering close(2) calls alone does not order notifications.
 func (c *Client) closeSockets(ctx context.Context) error {
 	var errs []error
+	timedOut := false
 	if c.rwPool {
 		timeout := c.timeout
 		if timeout <= 0 {
 			timeout = DefaultTimeout
 		}
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, timeout)
+		ctx, cancel = context.WithTimeoutCause(ctx, timeout, ErrDisconnectTimeout)
 		defer cancel()
 		// Start all secondary disconnects before waiting for any one peer.
 		// Keep the owner connected until all peers have responded.
@@ -161,13 +166,22 @@ func (c *Client) closeSockets(ctx context.Context) error {
 	for i := len(c.sockets) - 1; i >= 0; i-- {
 		socket := c.sockets[i]
 		if i > 0 && c.rwPool {
-			if err := socket.waitForEOF(ctx); err != nil {
+			if err := socket.waitForEOF(ctx); err == context.DeadlineExceeded && context.Cause(ctx) == ErrDisconnectTimeout {
+				timedOut = true
+			} else if err != nil {
 				errs = append(errs, fmt.Errorf("disconnect PFSD connection %d: %w", i, err))
 			}
 		}
 		errs = append(errs, socket.close())
 	}
-	return errors.Join(errs...)
+	err := errors.Join(errs...)
+	if !timedOut {
+		return err
+	}
+	if err != nil {
+		return errors.Join(err, ErrDisconnectTimeout)
+	}
+	return ErrDisconnectTimeout
 }
 
 // PFSD handles EOF on the control socket in its event loop. Wait until it

@@ -71,7 +71,11 @@ func TestFilesystemIntegration(t *testing.T) {
 		HostID:    hostID,
 		Flags:     ReadWrite,
 	})
-	defer c.Close()
+	defer func() {
+		if err := c.Close(); err != nil {
+			t.Errorf("close writable mount: %v", err)
+		}
+	}()
 
 	dir := root + "/case-" + strconv.Itoa(os.Getpid())
 	original, renamed := dir+"/original.bin", dir+"/renamed.bin"
