@@ -126,6 +126,11 @@ and published only after all archives have been extracted successfully.
 This is not an atomic replacement of an existing cluster and does not add
 durability guarantees beyond the installed PFSD implementation.
 
+After publication, a timeout waiting for secondary PFSD connections to
+disconnect is a warning if all local resources closed successfully. The next
+writer may have to wait for the lease to expire. File close errors, failed
+publication and other unmount errors still fail the command.
+
 On failure, local node files and incomplete PFS contents are retained for
 diagnosis; automatic rollback or resume is not implemented. Use fresh empty
 local and PFS destinations for another attempt. Never start a node from a
