@@ -111,6 +111,21 @@ func TestRWPoolCloseCancellationStillClosesSockets(t *testing.T) {
 	}
 }
 
+func TestRWPoolCloseCallerDeadline(t *testing.T) {
+	owner, _ := testPoolSocket(t)
+	extra, _ := testPoolSocket(t) // The daemon does not acknowledge the half-close.
+	c := &Client{rwPool: true, timeout: time.Second, sockets: []*socketTransport{owner, extra}}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Millisecond)
+	defer cancel()
+	err := c.CloseContext(ctx)
+	if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrDisconnectTimeout) {
+		t.Fatalf("caller deadline must not be a PFSD disconnect timeout: %v", err)
+	}
+	if !owner.closed || !extra.closed {
+		t.Fatal("leaked connection")
+	}
+}
+
 func waitDisconnect(conn *net.UnixConn, _, _, _ []byte) error {
 	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
 	_, err := io.Copy(io.Discard, conn)
