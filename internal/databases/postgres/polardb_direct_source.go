@@ -27,13 +27,6 @@ type polarDBDirectSource interface {
 	Close() error
 }
 
-type polarDBDirectWalkStats struct {
-	files         int64
-	nonEmptyFiles int64
-	bytes         int64
-	hasPgControl  bool
-}
-
 func polarDBDirectDataPath() string {
 	value, _ := conf.GetSetting(PolarDBDirectDataPathEnv)
 	return value

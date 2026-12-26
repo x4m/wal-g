@@ -182,18 +182,32 @@ func (c *Client) ReadDir(ctx context.Context, name string) ([]DirEntry, error) {
 	if err := validateCString("path", name, maxPathLen); err != nil {
 		return nil, err
 	}
+	names, err := c.readDirNames(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	entries := make([]DirEntry, 0, len(names))
+	for _, child := range names {
+		info, statErr := c.Stat(ctx, path.Join(name, child))
+		if statErr != nil {
+			return nil, statErr
+		}
+		entries = append(entries, DirEntry{Name: child, FileInfo: info})
+	}
+	return entries, nil
+}
+
+func (c *Client) readDirNames(ctx context.Context, name string) ([]string, error) {
 	c.rpcMu.Lock()
+	defer c.rpcMu.Unlock()
 	response, _, err := c.execute(ctx, requestOpenDir, []byte(name), len(name), nil, nil)
 	if err != nil {
-		c.rpcMu.Unlock()
 		return nil, err
 	}
 	if got := int32At(response, 32); got != responseOpenDir {
-		c.rpcMu.Unlock()
 		return nil, fmt.Errorf("unexpected PFSD response type: got %d, want %d", got, responseOpenDir)
 	}
 	if int32At(response, 160) != 0 {
-		c.rpcMu.Unlock()
 		return nil, &RPCError{Op: "opendir", Path: name, Err: responseErrno(response)}
 	}
 	dirInode, nextInode := int64At(response, 168), int64At(response, 176)
@@ -209,7 +223,6 @@ func (c *Client) ReadDir(ctx context.Context, name string) ([]DirEntry, error) {
 			putUint64(request, requestPayloadOffset+16, nextOffset)
 		}, dirents)
 		if callErr != nil {
-			c.rpcMu.Unlock()
 			return nil, callErr
 		}
 		result := int32At(response, 160)
@@ -217,12 +230,10 @@ func (c *Client) ReadDir(ctx context.Context, name string) ([]DirEntry, error) {
 			break
 		}
 		if result != 0 {
-			c.rpcMu.Unlock()
 			return nil, &RPCError{Op: "readdir", Path: name, Err: responseErrno(response)}
 		}
 		dataSize := uint64At(response, 184)
 		if dataSize > uint64(len(data)) || dataSize%direntSize != 0 {
-			c.rpcMu.Unlock()
 			return nil, fmt.Errorf("PFSD returned invalid directory data size %d", dataSize)
 		}
 		for offset := 0; offset < int(dataSize); offset += direntSize {
@@ -234,17 +245,7 @@ func (c *Client) ReadDir(ctx context.Context, name string) ([]DirEntry, error) {
 		nextInode = int64At(response, 168)
 		nextOffset = uint64At(response, 176)
 	}
-	c.rpcMu.Unlock()
-
-	entries := make([]DirEntry, 0, len(names))
-	for _, child := range names {
-		info, statErr := c.Stat(ctx, path.Join(name, child))
-		if statErr != nil {
-			return nil, statErr
-		}
-		entries = append(entries, DirEntry{Name: child, FileInfo: info})
-	}
-	return entries, nil
+	return names, nil
 }
 
 func (c *Client) pathMutation(ctx context.Context, op, name string, requestType, responseType int32, fill func([]byte)) error {

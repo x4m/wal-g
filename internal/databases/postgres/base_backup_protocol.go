@@ -79,6 +79,14 @@ func baseBackupSQL(options pglogrepl.BaseBackupOptions, serverVersion int) strin
 	if options.TablespaceMap {
 		parts = append(parts, "TABLESPACE_MAP")
 	}
+	parts = appendBaseBackupVerificationOptions(parts, options, serverVersion)
+	if serverVersion >= 15 {
+		return "BASE_BACKUP(" + strings.Join(parts, ", ") + ")"
+	}
+	return "BASE_BACKUP " + strings.Join(parts, " ")
+}
+
+func appendBaseBackupVerificationOptions(parts []string, options pglogrepl.BaseBackupOptions, serverVersion int) []string {
 	if options.NoVerifyChecksums {
 		if serverVersion >= 15 {
 			parts = append(parts, "VERIFY_CHECKSUMS false")
@@ -96,10 +104,7 @@ func baseBackupSQL(options pglogrepl.BaseBackupOptions, serverVersion int) strin
 	if serverVersion >= 17 && options.Incremental {
 		parts = append(parts, "INCREMENTAL")
 	}
-	if serverVersion >= 15 {
-		return "BASE_BACKUP(" + strings.Join(parts, ", ") + ")"
-	}
-	return "BASE_BACKUP " + strings.Join(parts, " ")
+	return parts
 }
 
 func receiveBaseBackupPosition(ctx context.Context, conn *pgconn.PgConn) (
@@ -164,17 +169,9 @@ func receiveBaseBackupTablespaces(ctx context.Context, conn *pgconn.PgConn) (
 			if msg.Values[0] == nil {
 				continue
 			}
-			oid, parseErr := strconv.ParseInt(string(msg.Values[0]), 10, 32)
-			if parseErr != nil {
-				return nil, fmt.Errorf("parse tablespace OID: %w", parseErr)
-			}
-			tablespace := pglogrepl.BaseBackupTablespace{OID: int32(oid), Location: string(msg.Values[1])}
-			if msg.Values[2] != nil {
-				size, parseErr := strconv.Atoi(string(msg.Values[2]))
-				if parseErr != nil {
-					return nil, fmt.Errorf("parse tablespace size: %w", parseErr)
-				}
-				tablespace.Size = int8(size)
+			tablespace, err := parseBaseBackupTablespace(msg.Values)
+			if err != nil {
+				return nil, err
 			}
 			tablespaces = append(tablespaces, tablespace)
 		case *pgproto3.CommandComplete:
@@ -186,4 +183,22 @@ func receiveBaseBackupTablespaces(ctx context.Context, conn *pgconn.PgConn) (
 			return nil, fmt.Errorf("BASE_BACKUP tablespaces: unexpected response %T", msg)
 		}
 	}
+}
+
+func parseBaseBackupTablespace(values [][]byte) (pglogrepl.BaseBackupTablespace, error) {
+	var ts pglogrepl.BaseBackupTablespace
+	oid, err := strconv.ParseInt(string(values[0]), 10, 32)
+	if err != nil {
+		return ts, fmt.Errorf("parse tablespace OID: %w", err)
+	}
+	ts.OID = int32(oid)
+	ts.Location = string(values[1])
+	if values[2] != nil {
+		size, err := strconv.Atoi(string(values[2]))
+		if err != nil {
+			return ts, fmt.Errorf("parse tablespace size: %w", err)
+		}
+		ts.Size = int8(size)
+	}
+	return ts, nil
 }

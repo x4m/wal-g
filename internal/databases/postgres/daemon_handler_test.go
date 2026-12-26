@@ -3,7 +3,6 @@ package postgres
 import (
 	"context"
 	"net"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -11,8 +10,9 @@ import (
 )
 
 func TestServe_ReturnsOnContextCancel(t *testing.T) {
-	socketPath := filepath.Join(t.TempDir(), "walg.sock")
-	l, err := net.Listen("unix", socketPath)
+	// A macOS temporary directory can already exceed the Unix socket path limit.
+	t.Chdir(t.TempDir())
+	l, err := net.Listen("unix", "walg.sock")
 	require.NoError(t, err)
 
 	ctx, cancel := context.WithCancel(t.Context())

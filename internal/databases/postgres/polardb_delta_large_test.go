@@ -50,7 +50,7 @@ func TestPolarDeltaLargeTruncatedMap(t *testing.T) {
 	binary.LittleEndian.PutUint64(header[4:12], uint64(math.MaxUint32)*uint64(DatabasePageSize))
 	binary.LittleEndian.PutUint32(header[12:], math.MaxUint32)
 	size := 16 + int64(math.MaxUint32)*(4+DatabasePageSize)
-	require.ErrorIs(t, p.writeIncrement("base/5/16479", bytes.NewReader(header[:]), size), io.EOF)
+	require.ErrorIs(t, p.writeIncrement(t.Context(), "base/5/16479", bytes.NewReader(header[:]), size), io.EOF)
 }
 
 func TestPolarDeltaMapChunkBoundary(t *testing.T) {
@@ -66,7 +66,7 @@ func TestPolarDeltaMapChunkBoundary(t *testing.T) {
 			}
 			binary.LittleEndian.PutUint32(data[len(data)-4:], last)
 			p, _, _ := newTestPolarRestore(t)
-			err := p.writeIncrement("base/5/16479", bytes.NewReader(data), 16+count*(4+DatabasePageSize))
+			err := p.writeIncrement(t.Context(), "base/5/16479", bytes.NewReader(data), 16+count*(4+DatabasePageSize))
 			if last == count-1 {
 				// A valid multi-chunk map reaches the (deliberately absent) base.
 				require.ErrorContains(t, err, "open PolarDB delta base")
@@ -198,7 +198,7 @@ func TestPolarDeltaLargeFileRoundTrip(t *testing.T) {
 			p, fs, _ := newTestPolarRestore(t)
 			large := &polarLargeTestFS{testPolarRestoreFS: fs, base: reader(base), writer: &polarLargeTestWriter{want: reader(tc.next)}}
 			p.fs = large
-			require.NoError(t, p.writeIncrement("base/5/16479", bytes.NewReader(delta), size))
+			require.NoError(t, p.writeIncrement(t.Context(), "base/5/16479", bytes.NewReader(delta), size))
 			require.True(t, large.done)
 
 			// Independently check the existing PostgreSQL decoder's large offsets

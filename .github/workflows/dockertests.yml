@@ -23,7 +23,25 @@ jobs:
   buildimages:
     name: Build images
     runs-on: ubuntu-latest
+    outputs:
+      polar-commands: ${{ steps.polar.outputs.commands }}
     steps:
+      # Only narrow PRs into the PolarDB branch or its stacked review branches.
+      # Keep the entire PostgreSQL suite (including delete) and shared storage tools.
+      - name: Select PolarDB Docker tests
+        id: polar
+        if: >-
+          github.event_name == 'pull_request' && github.repository == 'x4m/wal-g' &&
+          (github.base_ref == 'polardb-direct-native-go' || startsWith(github.base_ref, 'polar-'))
+        env:
+          COMMANDS: ${{ inputs.command-json-array }}
+        run: |
+          commands=$(jq -ce '
+            map(select(endswith(" pg_integration_test") or . == "make st_test" or startswith("make polardb_")))
+            | select(length > 0)
+          ' <<< "$COMMANDS")
+          echo "commands=$commands" >> "$GITHUB_OUTPUT"
+
       #  use cache to pass docker images to the test jobs
       - name: Docker images caching
         id: cache-images
@@ -87,7 +105,7 @@ jobs:
       matrix:
         # GH Actions lack of complex types support for inputs.
         # Workaround https://github.com/orgs/community/discussions/11692#discussioncomment-3187271
-        command: ${{ fromJSON(inputs.command-json-array) }}
+        command: ${{ fromJSON(needs.buildimages.outputs.polar-commands || inputs.command-json-array) }}
       # do not cancel all tests if one failed
       fail-fast: false
     steps:
