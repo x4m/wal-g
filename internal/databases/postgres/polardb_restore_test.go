@@ -28,6 +28,8 @@ type testPolarRestoreFS struct {
 	mu           sync.Mutex
 	published    []string
 	closed       bool
+	unmountErr   error
+	controlErr   error
 	closeFileErr error
 	renameErr    error
 	recordWrites *[]int
@@ -71,6 +73,9 @@ func (f *testPolarRestoreFile) Write(b []byte) (int, error) {
 
 func (f *testPolarRestoreFile) Close() error { return errors.Join(f.file.Close(), f.closeErr) }
 func (f *testPolarRestoreFS) Rename(_ context.Context, from, to string) error {
+	if f.controlErr != nil && strings.HasSuffix(to, "/global/pg_control") {
+		return f.controlErr
+	}
 	if f.renameErr != nil {
 		return f.renameErr
 	}
@@ -85,7 +90,7 @@ func (f *testPolarRestoreFS) Rename(_ context.Context, from, to string) error {
 func (f *testPolarRestoreFS) Remove(_ context.Context, name string) error {
 	return os.Remove(f.disk(name))
 }
-func (f *testPolarRestoreFS) Close() error { f.closed = true; return nil }
+func (f *testPolarRestoreFS) Close() error { f.closed = true; return f.unmountErr }
 
 func newTestPolarRestore(t *testing.T) (*polarDBRestoreInterpreter, *testPolarRestoreFS, string) {
 	t.Helper()
@@ -289,6 +294,34 @@ func TestPolarRestoreFetchStreamsArchives(t *testing.T) {
 	require.FileExists(t, filepath.Join(local, "backup_label"))
 	require.FileExists(t, f.disk("/vdb/restore/base/1/42"))
 	require.FileExists(t, f.disk("/vdb/restore/global/pg_control"))
+}
+
+func TestPolarRestoreDisconnectAfterPublication(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		unmountErr error
+		controlErr error
+		wantErr    error
+	}{
+		{"secondary timeout", errPolarDisconnectTimeout, nil, nil},
+		{"other timeout", context.DeadlineExceeded, nil, context.DeadlineExceeded},
+		{"mixed errors", errors.Join(errPolarDisconnectTimeout, io.ErrClosedPipe), nil, io.ErrClosedPipe},
+		{"failed publication", errPolarDisconnectTimeout, io.ErrClosedPipe, io.ErrClosedPipe},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &testPolarRestoreFS{root: t.TempDir(), unmountErr: tc.unmountErr, controlErr: tc.controlErr}
+			err := fetchPolarDBBackup(t.Context(), makePolarRestoreBackup(t), t.TempDir(), "/vdb/restore",
+				func(context.Context, string) (polarDBRestoreFS, error) { return f, nil })
+			require.ErrorIs(t, err, tc.wantErr)
+			require.True(t, f.closed)
+			if tc.controlErr != nil {
+				require.ErrorIs(t, err, tc.unmountErr)
+				require.NoFileExists(t, f.disk("/vdb/restore/global/pg_control"))
+			} else {
+				require.FileExists(t, f.disk("/vdb/restore/global/pg_control"))
+			}
+		})
+	}
 }
 
 func TestPolarRestoreRejectsBeforeMount(t *testing.T) {

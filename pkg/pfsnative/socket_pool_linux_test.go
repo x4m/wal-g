@@ -71,6 +71,32 @@ func TestRWPoolDisconnectsLeaseOwnerLast(t *testing.T) {
 	}
 }
 
+func TestRWPoolDisconnectTimeout(t *testing.T) {
+	for _, mixed := range []bool{false, true} {
+		owner, _ := testPoolSocket(t)
+		extra, _ := testPoolSocket(t) // The peer never replies to CloseWrite.
+		c := &Client{rwPool: true, timeout: 10 * time.Millisecond, sockets: []*socketTransport{owner, extra}}
+		if mixed {
+			if err := owner.conn.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		err := c.Close()
+		if !errors.Is(err, ErrDisconnectTimeout) || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected a disconnect timeout, got %v", err)
+		}
+		if mixed && !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("lost owner close failure: %v", err)
+		}
+		if (err == ErrDisconnectTimeout) == mixed {
+			t.Fatalf("unexpected standalone timeout (mixed=%t): %v", mixed, err)
+		}
+		if !owner.closed || !extra.closed {
+			t.Fatal("leaked connection")
+		}
+	}
+}
+
 func TestRWPoolCloseCancellationStillClosesSockets(t *testing.T) {
 	owner, _ := testPoolSocket(t)
 	extra, _ := testPoolSocket(t)

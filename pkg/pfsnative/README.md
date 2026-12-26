@@ -100,3 +100,7 @@ metadata range is released after mount; each host-ID range is held until Close.
 Secondary RW sockets are disconnected before the first socket to avoid
 transferring a live lease to a departing host. Peer EOF orders disconnects
 on the supported daemon; it does not acknowledge durable writes.
+If only this wait exceeds the internal disconnect budget, Close returns
+ErrDisconnectTimeout. Compare by equality to distinguish this from a joined
+error that also includes a local cleanup failure. A caller deadline expiring
+in CloseContext is not an internal disconnect timeout.
