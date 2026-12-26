@@ -92,7 +92,7 @@ func newTestPolarRestore(t *testing.T) (*polarDBRestoreInterpreter, *testPolarRe
 	f := &testPolarRestoreFS{root: t.TempDir()}
 	require.NoError(t, f.Mkdir(t.Context(), "/vdb/restore/"+polarRestoreTemporaryDir))
 	local := t.TempDir()
-	return newPolarDBRestoreInterpreter(t.Context(), f, "/vdb/restore", local), f, local
+	return newPolarDBRestoreInterpreter(f, "/vdb/restore", local), f, local
 }
 
 func polarTestHeader(name, contents string) *tar.Header {
@@ -102,17 +102,17 @@ func polarTestHeader(name, contents string) *tar.Header {
 func TestPolarRestoreRoutesAndPublishesControlLast(t *testing.T) {
 	p, f, local := newTestPolarRestore(t)
 	control := strings.Repeat("c", pgControlSize)
-	require.NoError(t, p.Interpret(strings.NewReader(control), polarTestHeader(PolarDBDirectPgControlPath, control)))
+	require.NoError(t, p.interpret(t.Context(), strings.NewReader(control), polarTestHeader(PolarDBDirectPgControlPath, control)))
 	require.NoFileExists(t, f.disk("/vdb/restore/global/pg_control"))
 	for _, name := range []string{"/PG_VERSION", "/backup_label", "/polar_shared_data/base/1/42"} {
-		require.NoError(t, p.Interpret(strings.NewReader("data"), polarTestHeader(name, "data")))
+		require.NoError(t, p.interpret(t.Context(), strings.NewReader("data"), polarTestHeader(name, "data")))
 	}
 	require.NoDirExists(t, filepath.Join(local, "polar_shared_data"))
 	require.FileExists(t, filepath.Join(local, "PG_VERSION"))
 	got, err := os.ReadFile(f.disk("/vdb/restore/base/1/42"))
 	require.NoError(t, err)
 	require.Equal(t, "data", string(got))
-	require.NoError(t, p.finish())
+	require.NoError(t, p.finish(t.Context()))
 	require.Equal(t, "/vdb/restore/global/pg_control", f.published[len(f.published)-1])
 	require.NoDirExists(t, filepath.Join(f.root, polarRestoreTemporaryDir))
 }
@@ -143,7 +143,7 @@ func TestPolarRestoreCoalescesWriteChunks(t *testing.T) {
 		data[i] = byte(i)
 	}
 	header := polarTestHeader("/polar_shared_data/base/1/42", string(data))
-	require.NoError(t, p.Interpret(&trickleReader{data: data, chunk: 64 << 10}, header))
+	require.NoError(t, p.interpret(t.Context(), &trickleReader{data: data, chunk: 64 << 10}, header))
 	require.Equal(t, []int{polarRestoreWriteBufferSize, polarRestoreWriteBufferSize, 333}, sizes)
 	got, err := os.ReadFile(f.disk("/vdb/restore/base/1/42"))
 	require.NoError(t, err)
@@ -153,7 +153,7 @@ func TestPolarRestoreCoalescesWriteChunks(t *testing.T) {
 func TestPolarRestoreReaderProgress(t *testing.T) {
 	b := make([]byte, 8)
 	stall := &trickleReader{data: []byte("x"), chunk: 0}
-	r := &polarRestoreReader{ctx: t.Context(), reader: io.MultiReader(strings.NewReader("a"), stall)}
+	r := newPolarRestoreReader(t.Context(), io.MultiReader(strings.NewReader("a"), stall))
 	n, err := r.Read(b)
 	require.ErrorIs(t, err, io.ErrNoProgress)
 	require.Equal(t, 1, n)
@@ -166,7 +166,7 @@ func TestPolarRestoreReaderProgress(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	r.ctx = ctx
+	r.checkCanceled = ctx.Err
 	r.reader = polarReaderFunc(func(p []byte) (int, error) {
 		cancel()
 		return copy(p, "d"), nil
@@ -184,12 +184,12 @@ func TestPolarRestoreRejectsUnsafeEntries(t *testing.T) {
 	for _, name := range []string{"../escape", "/polar_shared_data/../escape", "/polar_shared_data/base/../../escape", "//absolute", "bad\\name", "/polar_shared_data/.wal-g-restore/1", "/polar_shared_data/.wal-g-pg_control"} {
 		t.Run(name, func(t *testing.T) {
 			p, _, _ := newTestPolarRestore(t)
-			require.Error(t, p.Interpret(strings.NewReader("x"), polarTestHeader(name, "x")))
+			require.Error(t, p.interpret(t.Context(), strings.NewReader("x"), polarTestHeader(name, "x")))
 		})
 	}
 	for _, kind := range []byte{tar.TypeSymlink, tar.TypeLink, tar.TypeFifo, tar.TypeChar} {
 		p, _, _ := newTestPolarRestore(t)
-		require.Error(t, p.Interpret(strings.NewReader(""), &tar.Header{Name: "/polar_shared_data/base/link", Typeflag: kind, Linkname: "/outside"}))
+		require.Error(t, p.interpret(t.Context(), strings.NewReader(""), &tar.Header{Name: "/polar_shared_data/base/link", Typeflag: kind, Linkname: "/outside"}))
 	}
 }
 
@@ -197,6 +197,7 @@ func TestPolarRestoreFailuresDoNotPublishFile(t *testing.T) {
 	for _, failure := range []string{"short", "read", "close", "rename", "cancel"} {
 		t.Run(failure, func(t *testing.T) {
 			p, f, _ := newTestPolarRestore(t)
+			ctx := t.Context()
 			var reader io.Reader = strings.NewReader("data")
 			switch failure {
 			case "short":
@@ -208,11 +209,11 @@ func TestPolarRestoreFailuresDoNotPublishFile(t *testing.T) {
 			case "rename":
 				f.renameErr = io.ErrClosedPipe
 			case "cancel":
-				ctx, cancel := context.WithCancel(t.Context())
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithCancel(ctx)
 				cancel()
-				p.ctx = ctx
 			}
-			require.Error(t, p.Interpret(reader, polarTestHeader("/polar_shared_data/base/1/42", "data")))
+			require.Error(t, p.interpret(ctx, reader, polarTestHeader("/polar_shared_data/base/1/42", "data")))
 			require.NoFileExists(t, f.disk("/vdb/restore/base/1/42"))
 			require.NoFileExists(t, f.disk("/vdb/restore/global/pg_control"))
 		})
@@ -228,7 +229,7 @@ func TestPolarRestoreRetryAndConcurrentFiles(t *testing.T) {
 		go func(i int) {
 			defer wg.Done()
 			name := fmt.Sprintf("/polar_shared_data/base/1/%d", i)
-			errs <- p.Interpret(strings.NewReader("data"), polarTestHeader(name, "data"))
+			errs <- p.interpret(t.Context(), strings.NewReader("data"), polarTestHeader(name, "data"))
 		}(i)
 	}
 	wg.Wait()
@@ -237,11 +238,11 @@ func TestPolarRestoreRetryAndConcurrentFiles(t *testing.T) {
 		require.NoError(t, err)
 	}
 	// Replaying a tar after a download failure must replace a complete file.
-	require.NoError(t, p.Interpret(strings.NewReader("retry"), polarTestHeader("/polar_shared_data/base/1/0", "retry")))
+	require.NoError(t, p.interpret(t.Context(), strings.NewReader("retry"), polarTestHeader("/polar_shared_data/base/1/0", "retry")))
 	data, err := os.ReadFile(f.disk("/vdb/restore/base/1/0"))
 	require.NoError(t, err)
 	require.Equal(t, "retry", string(data))
-	require.ErrorContains(t, p.finish(), "no PolarDB shared pg_control")
+	require.ErrorContains(t, p.finish(t.Context()), "no PolarDB shared pg_control")
 }
 
 func TestPolarRestoreRootValidation(t *testing.T) {
@@ -341,7 +342,7 @@ func TestPolarRestoreExistingClaimPreventsExtraction(t *testing.T) {
 	require.DirExists(t, f.disk("/vdb/restore/"+polarRestoreTemporaryDir))
 }
 
-var _ internal.TarInterpreter = (*polarDBRestoreInterpreter)(nil)
+var _ internal.TarInterpreter = polarTarHandler(nil)
 
 func TestPolarRestoreCorruptControlTarNeverPublishes(t *testing.T) {
 	t.Setenv(conf.DownloadConcurrencySetting, "1")
@@ -384,7 +385,6 @@ func TestPolarRestoreStopDrainsActiveWrites(t *testing.T) {
 	p, f, _ := newTestPolarRestore(t)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	p.ctx = ctx
 	reader := &polarRestoreBlockingReader{entered: make(chan struct{}), release: make(chan struct{})}
 	defer func() {
 		select {
@@ -395,7 +395,7 @@ func TestPolarRestoreStopDrainsActiveWrites(t *testing.T) {
 	}()
 	written := make(chan error, 1)
 	go func() {
-		written <- p.Interpret(reader, polarTestHeader("/polar_shared_data/base/1/42", "data"))
+		written <- p.interpret(ctx, reader, polarTestHeader("/polar_shared_data/base/1/42", "data"))
 	}()
 	<-reader.entered
 	cancel()
@@ -411,7 +411,7 @@ func TestPolarRestoreStopDrainsActiveWrites(t *testing.T) {
 		t.Fatal("stop returned while a writer was active")
 	default:
 	}
-	require.ErrorContains(t, p.Interpret(strings.NewReader("data"), polarTestHeader("PG_VERSION", "data")), "closed")
+	require.ErrorContains(t, p.interpret(t.Context(), strings.NewReader("data"), polarTestHeader("PG_VERSION", "data")), "closed")
 	close(reader.release)
 	require.ErrorIs(t, <-written, context.Canceled)
 	select {
@@ -424,10 +424,10 @@ func TestPolarRestoreStopDrainsActiveWrites(t *testing.T) {
 
 func TestPolarRestoreControlValidation(t *testing.T) {
 	p, _, _ := newTestPolarRestore(t)
-	require.Error(t, p.Interpret(strings.NewReader("bad"), polarTestHeader(PolarDBDirectPgControlPath, "bad")))
+	require.Error(t, p.interpret(t.Context(), strings.NewReader("bad"), polarTestHeader(PolarDBDirectPgControlPath, "bad")))
 	first := strings.Repeat("a", pgControlSize)
 	second := strings.Repeat("b", pgControlSize)
-	require.NoError(t, p.Interpret(strings.NewReader(first), polarTestHeader(PolarDBDirectPgControlPath, first)))
-	require.NoError(t, p.Interpret(strings.NewReader(first), polarTestHeader(PolarDBDirectPgControlPath, first)))
-	require.ErrorContains(t, p.Interpret(strings.NewReader(second), polarTestHeader(PolarDBDirectPgControlPath, second)), "conflicting")
+	require.NoError(t, p.interpret(t.Context(), strings.NewReader(first), polarTestHeader(PolarDBDirectPgControlPath, first)))
+	require.NoError(t, p.interpret(t.Context(), strings.NewReader(first), polarTestHeader(PolarDBDirectPgControlPath, first)))
+	require.ErrorContains(t, p.interpret(t.Context(), strings.NewReader(second), polarTestHeader(PolarDBDirectPgControlPath, second)), "conflicting")
 }

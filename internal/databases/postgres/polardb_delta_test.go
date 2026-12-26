@@ -75,13 +75,13 @@ func TestPolarDeltaScanAndMerge(t *testing.T) {
 			p, fs, _ := newTestPolarRestore(t)
 			name := "base/1/42"
 			// Longer base also exercises truncation without changed pages.
-			require.NoError(t, p.writeFile(name, bytes.NewReader(append(append([]byte{}, old...), old...)), 2*DatabasePageSize))
-			require.NoError(t, p.writeIncrement(name, bytes.NewReader(delta), int64(len(delta))))
+			require.NoError(t, p.writeFile(t.Context(), name, bytes.NewReader(append(append([]byte{}, old...), old...)), 2*DatabasePageSize))
+			require.NoError(t, p.writeIncrement(t.Context(), name, bytes.NewReader(delta), int64(len(delta))))
 			got, err := os.ReadFile(fs.disk("/vdb/restore/" + name))
 			require.NoError(t, err)
 			require.Equal(t, data, got)
 			// Replaying the same tar is idempotent after publication.
-			require.NoError(t, p.writeIncrement(name, bytes.NewReader(delta), int64(len(delta))))
+			require.NoError(t, p.writeIncrement(t.Context(), name, bytes.NewReader(delta), int64(len(delta))))
 		})
 	}
 }
@@ -140,7 +140,7 @@ func TestPolarDeltaRejectsMalformedIncrement(t *testing.T) {
 				base = base[:1]
 			}
 			if kind != "missing base" {
-				require.NoError(t, p.writeFile("base/1/42", bytes.NewReader(base), int64(len(base))))
+				require.NoError(t, p.writeFile(t.Context(), "base/1/42", bytes.NewReader(base), int64(len(base))))
 			}
 			switch kind {
 			case "magic":
@@ -154,7 +154,7 @@ func TestPolarDeltaRejectsMalformedIncrement(t *testing.T) {
 			case "short payload":
 				data = data[:len(data)-1]
 			}
-			require.Error(t, p.writeIncrement("base/1/42", bytes.NewReader(data), int64(len(valid))))
+			require.Error(t, p.writeIncrement(t.Context(), "base/1/42", bytes.NewReader(data), int64(len(valid))))
 			require.NoFileExists(t, fs.disk("/vdb/restore/global/pg_control"))
 			if kind != "missing base" {
 				got, err := os.ReadFile(fs.disk("/vdb/restore/base/1/42"))

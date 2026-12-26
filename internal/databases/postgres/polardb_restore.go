@@ -62,7 +62,7 @@ func fetchPolarDBBackup(ctx context.Context, backup Backup, pgData, root string,
 	if err != nil {
 		return fmt.Errorf("mount PolarDB restore destination %q: %w", root, err)
 	}
-	interpreter := newPolarDBRestoreInterpreter(ctx, fs, root, pgData)
+	interpreter := newPolarDBRestoreInterpreter(fs, root, pgData)
 	// The generic extractor may return on cancellation before its workers.
 	// Drain active writers and refuse late callbacks before unmounting PFSD.
 	defer func() { interpreter.stop(); err = errors.Join(err, fs.Close()) }()
@@ -74,14 +74,15 @@ func fetchPolarDBBackup(ctx context.Context, backup Backup, pgData, root string,
 	for i := len(plans) - 1; i >= 0; i-- {
 		// Each layer has its own lifecycle: late extraction callbacks must not
 		// observe another layer's metadata. Only the newest layer has control.
-		layer := newPolarDBRestoreInterpreter(ctx, fs, root, pgData)
+		layer := newPolarDBRestoreInterpreter(fs, root, pgData)
 		layer.plan = &plans[i]
 		layer.latest = i == 0
+		entries := layer.entries(ctx)
 		if len(plans[i].concurrent) > 0 {
-			err = internal.ExtractAll(ctx, layer, plans[i].concurrent)
+			err = internal.ExtractAll(ctx, entries, plans[i].concurrent)
 		}
 		if err == nil {
-			err = internal.ExtractAll(ctx, layer, plans[i].sequential)
+			err = internal.ExtractAll(ctx, entries, plans[i].sequential)
 		}
 		layer.stop()
 		if err != nil {
@@ -95,7 +96,7 @@ func fetchPolarDBBackup(ctx context.Context, backup Backup, pgData, root string,
 		}
 	}
 	interpreter.stop()
-	if err = interpreter.finish(); err != nil {
+	if err = interpreter.finish(ctx); err != nil {
 		return err
 	}
 	tracelog.InfoLogger.Println("PolarDB backup restored directly through PFSD without local shared-data staging")
@@ -112,7 +113,6 @@ func polarRestoreRoot(root string) (string, error) {
 }
 
 type polarDBRestoreInterpreter struct {
-	ctx      context.Context
 	fs       polarDBRestoreFS
 	root     string
 	local    *FileTarInterpreter
@@ -126,8 +126,8 @@ type polarDBRestoreInterpreter struct {
 	seen     sync.Map
 }
 
-func newPolarDBRestoreInterpreter(ctx context.Context, fs polarDBRestoreFS, root, pgData string) *polarDBRestoreInterpreter {
-	return &polarDBRestoreInterpreter{ctx: ctx, fs: fs, root: root,
+func newPolarDBRestoreInterpreter(fs polarDBRestoreFS, root, pgData string) *polarDBRestoreInterpreter {
+	return &polarDBRestoreInterpreter{fs: fs, root: root,
 		local: NewFileTarInterpreter(pgData, BackupSentinelDto{}, FilesMetadataDto{}, nil, false)}
 }
 
@@ -145,7 +145,18 @@ func polarRestoreArchivePath(name string) (string, error) {
 	return name, nil
 }
 
-func (p *polarDBRestoreInterpreter) Interpret(reader io.Reader, header *tar.Header) (err error) {
+// Bind the extraction context only for the lifetime of the tar callback.
+type polarTarHandler func(io.Reader, *tar.Header) error
+
+func (fn polarTarHandler) Interpret(r io.Reader, h *tar.Header) error { return fn(r, h) }
+
+func (p *polarDBRestoreInterpreter) entries(ctx context.Context) polarTarHandler {
+	return func(r io.Reader, h *tar.Header) error {
+		return p.interpret(ctx, r, h)
+	}
+}
+
+func (p *polarDBRestoreInterpreter) interpret(ctx context.Context, reader io.Reader, header *tar.Header) error {
 	p.mu.Lock()
 	if p.stopped {
 		p.mu.Unlock()
@@ -154,15 +165,32 @@ func (p *polarDBRestoreInterpreter) Interpret(reader io.Reader, header *tar.Head
 	p.active.Add(1)
 	p.mu.Unlock()
 	defer p.active.Done()
-	if err := p.ctx.Err(); err != nil {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	name, err := polarRestoreArchivePath(header.Name)
 	if err != nil {
 		return err
 	}
+	if err = validatePolarEntry(name, header); err != nil {
+		return err
+	}
+	restore, increment := p.selectEntry(name, header.Typeflag == tar.TypeDir)
+	if restore {
+		if err = p.restoreEntry(ctx, name, reader, header, increment); err != nil {
+			return err
+		}
+	}
+	if p.plan != nil {
+		p.seen.Store(name, true)
+	}
+	return nil
+}
+
+func validatePolarEntry(name string, header *tar.Header) error {
 	if header.Typeflag != tar.TypeDir && header.Typeflag != tar.TypeReg && header.Typeflag != tar.TypeRegA {
-		return fmt.Errorf("unsupported PolarDB archive entry %q (type %d); links and special files are not supported", header.Name, header.Typeflag)
+		return fmt.Errorf("unsupported PolarDB archive entry %q (type %d); links and special files are not supported",
+			header.Name, header.Typeflag)
 	}
 	if name == "." && header.Typeflag != tar.TypeDir {
 		return fmt.Errorf("invalid archive root entry")
@@ -170,30 +198,28 @@ func (p *polarDBRestoreInterpreter) Interpret(reader io.Reader, header *tar.Head
 	if header.Size < 0 {
 		return fmt.Errorf("negative size for %q", header.Name)
 	}
-	var increment bool
-	if p.plan != nil {
-		archiveName := name
-		defer func() {
-			if err == nil {
-				p.seen.Store(archiveName, true)
-			}
-		}()
-		if header.Typeflag == tar.TypeDir {
-			if !p.latest {
-				return nil
-			}
-		} else {
-			desc, wanted := p.plan.files[name]
-			utilityFile := name == "backup_label" || name == "tablespace_map" || name == "polar_shared_data/global/pg_control"
-			if utilityFile && !p.latest {
-				return nil
-			}
-			if p.plan.files != nil && !(utilityFile && p.latest) && (!wanted || desc.IsSkipped) {
-				return nil
-			}
-			increment = wanted && desc.IsIncremented
-		}
+	return nil
+}
+
+func (p *polarDBRestoreInterpreter) selectEntry(name string, directory bool) (restore, increment bool) {
+	if p.plan == nil {
+		return true, false
 	}
+	if directory {
+		return p.latest, false
+	}
+	desc, wanted := p.plan.files[name]
+	switch name {
+	case "backup_label", "tablespace_map", "polar_shared_data/global/pg_control":
+		return p.latest, wanted && desc.IsIncremented
+	default:
+		return p.plan.files == nil || (wanted && !desc.IsSkipped), wanted && desc.IsIncremented
+	}
+}
+
+func (p *polarDBRestoreInterpreter) restoreEntry(
+	ctx context.Context, name string, reader io.Reader, header *tar.Header, increment bool,
+) error {
 	if name != "polar_shared_data" && !strings.HasPrefix(name, "polar_shared_data/") {
 		if increment {
 			return fmt.Errorf("unsupported local PolarDB increment %q", name)
@@ -209,7 +235,7 @@ func (p *polarDBRestoreInterpreter) Interpret(reader io.Reader, header *tar.Head
 		return fmt.Errorf("archive entry uses reserved restore path %q", name)
 	}
 	if header.Typeflag == tar.TypeDir {
-		return p.fs.MkdirAll(p.ctx, path.Join(p.root, name))
+		return p.fs.MkdirAll(ctx, path.Join(p.root, name))
 	}
 	if name == "" {
 		return fmt.Errorf("shared-data root is not a directory")
@@ -218,25 +244,29 @@ func (p *polarDBRestoreInterpreter) Interpret(reader io.Reader, header *tar.Head
 		if increment {
 			return fmt.Errorf("pg_control cannot be incremental")
 		}
-		if header.Size != pgControlSize {
-			return fmt.Errorf("invalid PolarDB pg_control size %d", header.Size)
-		}
-		data := make([]byte, pgControlSize)
-		if _, err = io.ReadFull(reader, data); err != nil {
-			return err
-		}
-		p.mu.Lock()
-		defer p.mu.Unlock()
-		if p.control != nil && !bytes.Equal(p.control, data) {
-			return fmt.Errorf("conflicting PolarDB pg_control entries")
-		}
-		p.control = data
-		return nil
+		return p.readControl(reader, header.Size)
 	}
 	if increment {
-		return p.writeIncrement(name, reader, header.Size)
+		return p.writeIncrement(ctx, name, reader, header.Size)
 	}
-	return p.writeFile(name, reader, header.Size)
+	return p.writeFile(ctx, name, reader, header.Size)
+}
+
+func (p *polarDBRestoreInterpreter) readControl(reader io.Reader, size int64) error {
+	if size != pgControlSize {
+		return fmt.Errorf("invalid PolarDB pg_control size %d", size)
+	}
+	data := make([]byte, pgControlSize)
+	if _, err := io.ReadFull(reader, data); err != nil {
+		return err
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.control != nil && !bytes.Equal(p.control, data) {
+		return fmt.Errorf("conflicting PolarDB pg_control entries")
+	}
+	p.control = data
+	return nil
 }
 
 func (p *polarDBRestoreInterpreter) stop() {
@@ -248,18 +278,20 @@ func (p *polarDBRestoreInterpreter) stop() {
 
 // ExtractAll may retry a complete tar after a partial download. Each attempt
 // writes a new temporary file and replaces the destination only after close.
-func (p *polarDBRestoreInterpreter) writeFile(name string, reader io.Reader, size int64, beforePublish ...func() error) error {
+func (p *polarDBRestoreInterpreter) writeFile(
+	ctx context.Context, name string, reader io.Reader, size int64, beforePublish ...func() error,
+) error {
 	destination := path.Join(p.root, name)
-	if err := p.fs.MkdirAll(p.ctx, path.Dir(destination)); err != nil {
+	if err := p.fs.MkdirAll(ctx, path.Dir(destination)); err != nil {
 		return err
 	}
 	temporary := path.Join(p.root, polarRestoreTemporaryDir, fmt.Sprint(p.sequence.Add(1)))
-	file, err := p.fs.Create(p.ctx, temporary)
+	file, err := p.fs.Create(ctx, temporary)
 	if err != nil {
 		return fmt.Errorf("create PolarDB restore file %q: %w", name, err)
 	}
 	// Bound memory by the number of extraction workers, not database size.
-	source := io.LimitReader(&polarRestoreReader{ctx: p.ctx, reader: reader}, size)
+	source := io.LimitReader(newPolarRestoreReader(ctx, reader), size)
 	// Avoid a full 4 MiB allocation for every catalog file and empty fork.
 	bufSize := min(int64(polarRestoreWriteBufferSize), max(size, 1))
 	n, copyErr := io.CopyBuffer(file, source, make([]byte, bufSize))
@@ -268,7 +300,7 @@ func (p *polarDBRestoreInterpreter) writeFile(name string, reader io.Reader, siz
 		copyErr = io.ErrUnexpectedEOF
 	}
 	if err = errors.Join(copyErr, closeErr); err == nil {
-		err = p.ctx.Err()
+		err = ctx.Err()
 	}
 	if err == nil {
 		for _, closeSource := range beforePublish {
@@ -278,25 +310,29 @@ func (p *polarDBRestoreInterpreter) writeFile(name string, reader io.Reader, siz
 		}
 	}
 	if err == nil {
-		err = p.fs.Rename(p.ctx, temporary, destination)
+		err = p.fs.Rename(ctx, temporary, destination)
 	}
 	if err != nil {
-		_ = p.fs.Remove(p.ctx, temporary)
+		_ = p.fs.Remove(ctx, temporary)
 		return fmt.Errorf("restore PolarDB file %q: %w", name, err)
 	}
 	return nil
 }
 
 type polarRestoreReader struct {
-	ctx    context.Context
-	reader io.Reader
+	checkCanceled func() error
+	reader        io.Reader
+}
+
+func newPolarRestoreReader(ctx context.Context, reader io.Reader) *polarRestoreReader {
+	return &polarRestoreReader{checkCanceled: ctx.Err, reader: reader}
 }
 
 func (r *polarRestoreReader) Read(b []byte) (int, error) {
 	const maxEmptyReads = 100 // as in bufio.Reader
 	n, empty := 0, 0
 	for n < len(b) {
-		if err := r.ctx.Err(); err != nil {
+		if err := r.checkCanceled(); err != nil {
 			return n, err
 		}
 		m, err := r.reader.Read(b[n:])
@@ -316,8 +352,8 @@ func (r *polarRestoreReader) Read(b []byte) (int, error) {
 	return n, nil
 }
 
-func (p *polarDBRestoreInterpreter) finish() error {
-	if err := p.ctx.Err(); err != nil {
+func (p *polarDBRestoreInterpreter) finish(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	p.mu.Lock()
@@ -325,14 +361,14 @@ func (p *polarDBRestoreInterpreter) finish() error {
 	if p.control == nil {
 		return fmt.Errorf("backup has no PolarDB shared pg_control; refusing to complete restore")
 	}
-	if err := p.writeFile(polarRestoreControl, bytes.NewReader(p.control), int64(len(p.control))); err != nil {
+	if err := p.writeFile(ctx, polarRestoreControl, bytes.NewReader(p.control), int64(len(p.control))); err != nil {
 		return err
 	}
-	if err := p.fs.Remove(p.ctx, path.Join(p.root, polarRestoreTemporaryDir)); err != nil {
+	if err := p.fs.Remove(ctx, path.Join(p.root, polarRestoreTemporaryDir)); err != nil {
 		return err
 	}
-	if err := p.fs.MkdirAll(p.ctx, path.Join(p.root, "global")); err != nil {
+	if err := p.fs.MkdirAll(ctx, path.Join(p.root, "global")); err != nil {
 		return err
 	}
-	return p.fs.Rename(p.ctx, path.Join(p.root, polarRestoreControl), path.Join(p.root, "global/pg_control"))
+	return p.fs.Rename(ctx, path.Join(p.root, polarRestoreControl), path.Join(p.root, "global/pg_control"))
 }
