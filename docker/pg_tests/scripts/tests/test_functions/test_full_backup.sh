@@ -19,6 +19,29 @@ dump_and_bench() {
   pgbench -c 2 -T 100000000 -S &
 }
 
+# Switching WAL does not wait for archive_command. Do not drop the source
+# until the archiver has acknowledged the segment containing the last commit.
+switch_and_wait_for_archive() {
+  if awk 'BEGIN {exit !('"$PG_VERSION"' >= 10)}'; then
+    segment=$(psql -XAtq -v ON_ERROR_STOP=1 -c 'SELECT pg_walfile_name(pg_switch_wal())') || return 1
+    wal_dir=pg_wal
+  else
+    segment=$(psql -XAtq -v ON_ERROR_STOP=1 -c 'SELECT pg_xlogfile_name(pg_switch_xlog())') || return 1
+    wal_dir=pg_xlog
+  fi
+
+  remaining=60
+  until [ -f "$PGDATA/$wal_dir/archive_status/$segment.done" ]; do
+    if [ "$remaining" -eq 0 ]; then
+      echo "Timed out waiting for $segment to be archived" >&2
+      psql -X -c 'TABLE pg_stat_archiver' >&2
+      return 1
+    fi
+    sleep 1
+    remaining=$((remaining - 1))
+  done
+}
+
 test_wal_overwrites() {
   # Also we test here WAL overwrite prevention as a part of regular backup functionality
   # First test that .history files prevent overwrite even if WALG_PREVENT_WAL_OVERWRITE is false
@@ -77,12 +100,7 @@ test_full_backup()
     dump_and_bench
 
     echo transporting last wal files
-    if awk 'BEGIN {exit !('"$PG_VERSION"' >= 10)}'; then
-      echo 'select pg_switch_wal();' | psql
-    else
-      echo 'select pg_switch_xlog();' | psql
-    fi
-    sleep 2
+    switch_and_wait_for_archive || return 1
   fi
 
   drop_pg
