@@ -122,8 +122,8 @@ func readPolarIncrement(ctx context.Context, open func(context.Context) (io.Read
 }
 
 func polarBoundedPageSource(ctx context.Context, source io.Reader, size int64) io.Reader {
-	return bufio.NewReaderSize(&polarRestoreReader{ctx: ctx, reader: io.LimitReader(io.MultiReader(
-		source, &ioextensions.ZeroReader{}), size)}, 1<<20)
+	bounded := io.LimitReader(io.MultiReader(source, &ioextensions.ZeroReader{}), size)
+	return bufio.NewReaderSize(newPolarRestoreReader(ctx, bounded), 1<<20)
 }
 
 type polarSelectedPages struct {

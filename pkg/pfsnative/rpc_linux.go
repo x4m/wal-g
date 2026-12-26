@@ -397,7 +397,8 @@ func firstChannel(mapping []byte, h shmHeader) ([]byte, int, error) {
 	}
 	stride := channelBuffers + channelRequestsCount*int(h.UnitSize)
 	if channelHeaderOffset+stride > len(mapping) {
-		return nil, 0, fmt.Errorf("PFSD shared memory channel is truncated: size=%d unit=%d requests=%d", len(mapping), h.UnitSize, channelRequestsCount)
+		return nil, 0, fmt.Errorf("PFSD shared memory channel is truncated: size=%d unit=%d requests=%d",
+			len(mapping), h.UnitSize, channelRequestsCount)
 	}
 	ch := mapping[channelHeaderOffset : channelHeaderOffset+stride]
 	if uint32At(ch, 4) != shmMagic || uint64At(ch, 16) != h.UnitSize {

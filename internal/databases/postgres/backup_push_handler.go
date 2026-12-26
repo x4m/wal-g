@@ -210,22 +210,8 @@ func (bh *BackupHandler) startBackup(ctx context.Context) error {
 		return fmt.Errorf("failed to build query runner: %v", err)
 	}
 	if polarDBDirectDataPath() != "" {
-		if err := bh.Workers.QueryRunner.lockPolarDBDirectBackup(ctx); err != nil {
+		if err := bh.Workers.QueryRunner.preparePolarDBBackup(ctx); err != nil {
 			return err
-		}
-		if err := bh.Workers.QueryRunner.EnablePolarBackupWalSwitch(ctx); err != nil {
-			return err
-		}
-		fullPageWrites, err := bh.Workers.QueryRunner.GetFullPageWrites(ctx)
-		if err != nil {
-			return err
-		}
-		dataChecksums, err := bh.Workers.QueryRunner.GetDataChecksums(ctx)
-		if err != nil {
-			return err
-		}
-		if fullPageWrites != "on" && dataChecksums != "on" {
-			return fmt.Errorf("unsafe PolarDB backup: full_page_writes and data_checksums are both disabled")
 		}
 	}
 
@@ -275,21 +261,9 @@ func (bh *BackupHandler) startBackup(ctx context.Context) error {
 func (bh *BackupHandler) handleDeltaBackup(ctx context.Context, folder storage.Folder) error {
 	if len(bh.prevBackupInfo.name) > 0 && bh.prevBackupInfo.sentinelDto.BackupStartLSN != nil {
 		if polarDBDirectDataPath() != "" {
-			if err := validatePolarDeltaBase(bh.prevBackupInfo.name, bh.prevBackupInfo.sentinelDto,
-				bh.CurBackupInfo.Name, bh.PgInfo.PgVersion, bh.PgInfo.systemIdentifier, bh.CurBackupInfo.startLSN); err != nil {
+			if err := bh.validatePolarDeltaBackup(ctx); err != nil {
 				return err
 			}
-			if viper.GetBool(conf.UseWalDeltaSetting) || viper.GetBool(conf.ForceWalDetal) {
-				return fmt.Errorf("PolarDB delta uses full page scanning; disable WALG_USE_WAL_DELTA and WALG_FORCE_WAL_DELTA")
-			}
-			fpw, err := bh.Workers.QueryRunner.GetFullPageWrites(ctx)
-			if err != nil {
-				return err
-			}
-			if fpw != "on" {
-				return fmt.Errorf("PolarDB full-scan delta currently requires full_page_writes=on")
-			}
-			tracelog.InfoLogger.Println("PolarDB delta: scanning shared relation pages without WAL maps or mtime skipping")
 		}
 		tracelog.InfoLogger.Println("Delta backup enabled")
 		tracelog.DebugLogger.Printf("Previous backup: %s\nBackup start LSN: %s", bh.prevBackupInfo.name,
@@ -326,6 +300,25 @@ func (bh *BackupHandler) handleDeltaBackup(ctx context.Context, folder storage.F
 		bh.CurBackupInfo.Name = bh.CurBackupInfo.Name + "_D_" + utility.StripWalFileName(bh.prevBackupInfo.name)
 		tracelog.DebugLogger.Printf("Suffixing Backup name with Delta info: %s", bh.CurBackupInfo.Name)
 	}
+	return nil
+}
+
+func (bh *BackupHandler) validatePolarDeltaBackup(ctx context.Context) error {
+	if err := validatePolarDeltaBase(bh.prevBackupInfo.name, bh.prevBackupInfo.sentinelDto,
+		bh.CurBackupInfo.Name, bh.PgInfo.PgVersion, bh.PgInfo.systemIdentifier, bh.CurBackupInfo.startLSN); err != nil {
+		return err
+	}
+	if viper.GetBool(conf.UseWalDeltaSetting) || viper.GetBool(conf.ForceWalDetal) {
+		return fmt.Errorf("PolarDB delta uses full page scanning; disable WALG_USE_WAL_DELTA and WALG_FORCE_WAL_DELTA")
+	}
+	fpw, err := bh.Workers.QueryRunner.GetFullPageWrites(ctx)
+	if err != nil {
+		return err
+	}
+	if fpw != "on" {
+		return fmt.Errorf("PolarDB full-scan delta currently requires full_page_writes=on")
+	}
+	tracelog.InfoLogger.Println("PolarDB delta: scanning shared relation pages without WAL maps or mtime skipping")
 	return nil
 }
 
@@ -382,26 +375,7 @@ func (bh *BackupHandler) uploadBackup(ctx context.Context) internal.TarFileSets 
 	err = bh.Arguments.composerInitFunc(ctx, bh)
 	tracelog.ErrorLogger.FatalOnError(err)
 
-	tracelog.InfoLogger.Println("Walking ...")
-	directDataPath := polarDBDirectDataPath()
-	var directSource polarDBDirectSource
-	if directDataPath != "" {
-		directSource, err = openPolarDBDirectSource(ctx, directDataPath, polarBackupSource)
-		tracelog.ErrorLogger.FatalOnError(err)
-	}
-	err = filepath.Walk(bh.PgInfo.PgDataDirectory, func(path string, info os.FileInfo, walkErr error) error {
-		if directDataPath != "" && walkErr == nil && info.IsDir() &&
-			path == filepath.Join(bh.PgInfo.PgDataDirectory, "polar_shared_data") {
-			return filepath.SkipDir
-		}
-		return bundle.HandleWalkedFSObject(path, info, walkErr)
-	})
-	tracelog.ErrorLogger.FatalOnError(err)
-	if directDataPath != "" {
-		tracelog.InfoLogger.Printf("Walking PolarDB shared data directly through PFSD: %s", directDataPath)
-		err = directSource.AddToBundle(ctx, bundle, bh.PgInfo.PgDataDirectory)
-		tracelog.ErrorLogger.FatalOnError(err)
-	}
+	directSource := bh.walkBackupSources(ctx)
 
 	tracelog.InfoLogger.Println("Packing ...")
 	tarFileSets, err := bundle.FinishTarComposer()
@@ -448,6 +422,32 @@ func (bh *BackupHandler) uploadBackup(ctx context.Context) internal.TarFileSets 
 		tracelog.ErrorLogger.Fatalf("Cannot finish backup because of changed timeline.")
 	}
 	return tarFileSets
+}
+
+func (bh *BackupHandler) walkBackupSources(ctx context.Context) polarDBDirectSource {
+	bundle := bh.Workers.Bundle
+	tracelog.InfoLogger.Println("Walking ...")
+	directDataPath := polarDBDirectDataPath()
+	var directSource polarDBDirectSource
+	var err error
+	if directDataPath != "" {
+		directSource, err = openPolarDBDirectSource(ctx, directDataPath, polarBackupSource)
+		tracelog.ErrorLogger.FatalOnError(err)
+	}
+	err = filepath.Walk(bh.PgInfo.PgDataDirectory, func(path string, info os.FileInfo, walkErr error) error {
+		if directDataPath != "" && walkErr == nil && info.IsDir() &&
+			path == filepath.Join(bh.PgInfo.PgDataDirectory, "polar_shared_data") {
+			return filepath.SkipDir
+		}
+		return bundle.HandleWalkedFSObject(path, info, walkErr)
+	})
+	tracelog.ErrorLogger.FatalOnError(err)
+	if directDataPath != "" {
+		tracelog.InfoLogger.Printf("Walking PolarDB shared data directly through PFSD: %s", directDataPath)
+		err = directSource.AddToBundle(ctx, bundle, bh.PgInfo.PgDataDirectory)
+		tracelog.ErrorLogger.FatalOnError(err)
+	}
+	return directSource
 }
 
 // HandleBackupPush handles the backup being read from Postgres or filesystem and being pushed to the repository

@@ -8,6 +8,27 @@ import (
 	"github.com/wal-g/wal-g/utility"
 )
 
+func (queryRunner *PgQueryRunner) preparePolarDBBackup(ctx context.Context) error {
+	if err := queryRunner.lockPolarDBDirectBackup(ctx); err != nil {
+		return err
+	}
+	if err := queryRunner.EnablePolarBackupWalSwitch(ctx); err != nil {
+		return err
+	}
+	fullPageWrites, err := queryRunner.GetFullPageWrites(ctx)
+	if err != nil {
+		return err
+	}
+	dataChecksums, err := queryRunner.GetDataChecksums(ctx)
+	if err != nil {
+		return err
+	}
+	if fullPageWrites != "on" && dataChecksums != "on" {
+		return fmt.Errorf("unsafe PolarDB backup: full_page_writes and data_checksums are both disabled")
+	}
+	return nil
+}
+
 // A session lock must outlive both pg_backup_stop and sentinel publication.
 // Use the same PGDATABASE for every backup of a cluster: PostgreSQL advisory
 // locks are database-local. Never kill the competing backup process.

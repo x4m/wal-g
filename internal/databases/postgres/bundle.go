@@ -271,32 +271,7 @@ func (bundle *Bundle) addToBundleWithOpener(
 	tracelog.DebugLogger.Println(fileInfoHeader.Name)
 
 	if !excluded && info.Mode().IsRegular() {
-		baseFiles := bundle.getIncrementBaseFiles()
-		baseFile, wasInBase := baseFiles[fileInfoHeader.Name]
-		// It is important to take MTime before ReadIncrementalFile()
-		time := info.ModTime()
-
-		// We do not rely here on monotonic time, instead we backup file if MTime changed somehow
-		// For details see
-		//nolint:lll    // https://www.postgresql.org/message-id/flat/F0627DEB-7D0D-429B-97A9-D321450365B4%40yandex-team.ru#F0627DEB-7D0D-429B-97A9-D321450365B4@yandex-team.ru
-
-		// Keep the PostgreSQL mtime fast path for local files. PFS can leave
-		// mtime unchanged on in-place writes, so shared files must be read.
-		trustMtime := polarDBDirectDataPath() == "" || opener == nil
-		if trustMtime && (wasInBase || bundle.forceIncremental) && (time.Equal(baseFile.MTime)) {
-			// File was not changed since previous backup
-			tracelog.DebugLogger.Println("Skipped due to unchanged modification time: " + path)
-			bundle.TarBallComposer.SkipFile(fileInfoHeader, info)
-			return nil
-		}
-		isIncremented := bundle.isIncremented(path, wasInBase, info)
-		if polarDBDirectDataPath() != "" {
-			// Changed local compute files and unsupported shared forks are copied whole.
-			isIncremented = isIncremented && opener != nil && polarDeltaPageFile(fileInfoHeader.Name, info.Size())
-		}
-		composeInfo := internal.NewComposeFileInfo(path, info, wasInBase, isIncremented, fileInfoHeader)
-		composeInfo.Open = opener
-		bundle.TarBallComposer.AddFile(composeInfo)
+		bundle.addRegularFile(path, info, fileInfoHeader, opener)
 	} else {
 		err := bundle.TarBallComposer.AddHeader(fileInfoHeader, info)
 		if err != nil {
@@ -308,6 +283,37 @@ func (bundle *Bundle) addToBundleWithOpener(
 	}
 
 	return nil
+}
+
+func (bundle *Bundle) addRegularFile(
+	path string, info os.FileInfo, fileInfoHeader *tar.Header, opener func(context.Context) (io.ReadCloser, error),
+) {
+	baseFiles := bundle.getIncrementBaseFiles()
+	baseFile, wasInBase := baseFiles[fileInfoHeader.Name]
+	// It is important to take MTime before ReadIncrementalFile()
+	time := info.ModTime()
+
+	// We do not rely here on monotonic time, instead we backup file if MTime changed somehow
+	// For details see
+	//nolint:lll    // https://www.postgresql.org/message-id/flat/F0627DEB-7D0D-429B-97A9-D321450365B4%40yandex-team.ru#F0627DEB-7D0D-429B-97A9-D321450365B4@yandex-team.ru
+
+	// Keep the PostgreSQL mtime fast path for local files. PFS can leave
+	// mtime unchanged on in-place writes, so shared files must be read.
+	trustMtime := polarDBDirectDataPath() == "" || opener == nil
+	if trustMtime && (wasInBase || bundle.forceIncremental) && (time.Equal(baseFile.MTime)) {
+		// File was not changed since previous backup
+		tracelog.DebugLogger.Println("Skipped due to unchanged modification time: " + path)
+		bundle.TarBallComposer.SkipFile(fileInfoHeader, info)
+		return
+	}
+	isIncremented := bundle.isIncremented(path, wasInBase, info)
+	if polarDBDirectDataPath() != "" {
+		// Changed local compute files and unsupported shared forks are copied whole.
+		isIncremented = isIncremented && opener != nil && polarDeltaPageFile(fileInfoHeader.Name, info.Size())
+	}
+	composeInfo := internal.NewComposeFileInfo(path, info, wasInBase, isIncremented, fileInfoHeader)
+	composeInfo.Open = opener
+	bundle.TarBallComposer.AddFile(composeInfo)
 }
 
 // AddDirectFile adds a file whose bytes are supplied by a non-POSIX source,

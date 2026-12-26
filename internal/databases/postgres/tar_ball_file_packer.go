@@ -134,20 +134,8 @@ func (p *TarBallFilePackerImpl) PackFileIntoTar(ctx context.Context, cfi *intern
 func (p *TarBallFilePackerImpl) createFileReadCloser(ctx context.Context, cfi *internal.ComposeFileInfo) (io.ReadCloser, error) {
 	var fileReadCloser io.ReadCloser
 	var err error
-	if cfi.IsIncremented && cfi.Open != nil {
-		if p.incrementFromLsn == nil || p.deltaMap != nil {
-			return nil, errors.New("direct PolarDB delta requires a base LSN and full page scanning")
-		}
-		fileReadCloser, cfi.Header.Size, err = readPolarIncrement(ctx, cfi.Open, cfi.FileInfo.Size(), *p.incrementFromLsn)
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, internal.NewFileNotExistError(cfi.Path)
-		}
-		if _, invalid := err.(pg_errors.InvalidBlockError); !invalid {
-			return fileReadCloser, err
-		}
-		// Reopen through the same non-POSIX source, never the archive path.
-		cfi.IsIncremented = false
-		cfi.Header.Size = cfi.FileInfo.Size()
+	if cfi.Open != nil {
+		return p.openDirectFile(ctx, cfi)
 	}
 	if cfi.IsIncremented {
 		var bitmap *roaring.Bitmap
@@ -186,29 +174,48 @@ func (p *TarBallFilePackerImpl) createFileReadCloser(ctx context.Context, cfi *i
 			return nil, errors.Wrapf(err, "PackFileIntoTar: failed reading incremental file '%s'\n", cfi.Path)
 		}
 	} else {
-		if cfi.Open != nil {
-			fileReadCloser, err = cfi.Open(ctx)
-			if errors.Is(err, os.ErrNotExist) {
-				return nil, internal.NewFileNotExistError(cfi.Path)
-			}
-			if err == nil {
-				// Match StartReadingFile for a hot non-POSIX source: ignore
-				// extensions after stat, and pad concurrent truncation. WAL
-				// recovery supplies the subsequent relation changes. Only EOF
-				// is padded; transport and I/O errors must still fail backup.
-				fileReadCloser = &ioextensions.ReadCascadeCloser{
-					Reader: bufio.NewReaderSize(
-						io.LimitReader(io.MultiReader(fileReadCloser, &ioextensions.ZeroReader{}), cfi.Header.Size),
-						polarDirectReadBufferSize),
-					Closer: fileReadCloser,
-				}
-			}
-		} else {
-			fileReadCloser, err = internal.StartReadingFile(ctx, cfi.Header, cfi.FileInfo, cfi.Path)
-		}
+		fileReadCloser, err = internal.StartReadingFile(ctx, cfi.Header, cfi.FileInfo, cfi.Path)
 		if err != nil {
 			return nil, err
 		}
+	}
+	return fileReadCloser, nil
+}
+
+func (p *TarBallFilePackerImpl) openDirectFile(ctx context.Context, cfi *internal.ComposeFileInfo) (io.ReadCloser, error) {
+	if cfi.IsIncremented {
+		var fileReadCloser io.ReadCloser
+		var err error
+		if p.incrementFromLsn == nil || p.deltaMap != nil {
+			return nil, errors.New("direct PolarDB delta requires a base LSN and full page scanning")
+		}
+		fileReadCloser, cfi.Header.Size, err = readPolarIncrement(ctx, cfi.Open, cfi.FileInfo.Size(), *p.incrementFromLsn)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, internal.NewFileNotExistError(cfi.Path)
+		}
+		if _, invalid := err.(pg_errors.InvalidBlockError); !invalid {
+			return fileReadCloser, err
+		}
+		// Reopen through the same non-POSIX source, never the archive path.
+		cfi.IsIncremented = false
+		cfi.Header.Size = cfi.FileInfo.Size()
+	}
+	fileReadCloser, err := cfi.Open(ctx)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, internal.NewFileNotExistError(cfi.Path)
+	}
+	if err != nil {
+		return nil, err
+	}
+	// Match StartReadingFile for a hot non-POSIX source: ignore
+	// extensions after stat, and pad concurrent truncation. WAL
+	// recovery supplies the subsequent relation changes. Only EOF
+	// is padded; transport and I/O errors must still fail backup.
+	fileReadCloser = &ioextensions.ReadCascadeCloser{
+		Reader: bufio.NewReaderSize(
+			io.LimitReader(io.MultiReader(fileReadCloser, &ioextensions.ZeroReader{}), cfi.Header.Size),
+			polarDirectReadBufferSize),
+		Closer: fileReadCloser,
 	}
 	return fileReadCloser, nil
 }

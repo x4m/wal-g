@@ -46,7 +46,10 @@ func (f *nativePolarDBRestoreFS) Create(ctx context.Context, name string) (io.Wr
 	if err != nil {
 		return nil, err
 	}
-	return &nativePolarRestoreWriter{ctx: ctx, File: file}, nil
+	return &nativePolarRestoreWriter{
+		Closer: file,
+		write:  func(b []byte) (int, error) { return file.WriteContext(ctx, b) },
+	}, nil
 }
 func (f *nativePolarDBRestoreFS) Open(ctx context.Context, name string) (io.ReadCloser, error) {
 	return f.client.OpenFile(ctx, name, os.O_RDONLY, 0)
@@ -60,8 +63,8 @@ func (f *nativePolarDBRestoreFS) Remove(ctx context.Context, name string) error 
 func (f *nativePolarDBRestoreFS) Close() error { return f.client.Close() }
 
 type nativePolarRestoreWriter struct {
-	ctx context.Context
-	*pfsnative.File
+	io.Closer
+	write func([]byte) (int, error)
 }
 
-func (w *nativePolarRestoreWriter) Write(b []byte) (int, error) { return w.File.WriteContext(w.ctx, b) }
+func (w *nativePolarRestoreWriter) Write(b []byte) (int, error) { return w.write(b) }

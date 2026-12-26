@@ -17,7 +17,7 @@ import (
 
 type polarRestorePlan struct {
 	name                   string
-	files                  map[string]internal.BackupFileDescription
+	files                  internal.BackupFileList
 	concurrent, sequential []internal.ReaderMaker
 }
 
@@ -39,41 +39,13 @@ func planPolarRestore(ctx context.Context, backup Backup) ([]polarRestorePlan, e
 		if err != nil {
 			return nil, err
 		}
-		if s.TablespaceSpec != nil && !s.TablespaceSpec.empty() {
-			return nil, fmt.Errorf("streaming PolarDB restore does not yet support tablespaces")
-		}
-		if child != nil {
-			if err = validatePolarDeltaBase(backup.Name, s, childName, child.PgVersion, child.SystemIdentifier, *child.BackupStartLSN); err != nil {
-				return nil, err
-			}
-			if *child.IncrementFromLSN != *s.BackupStartLSN {
-				return nil, fmt.Errorf("PolarDB delta base LSN mismatch")
-			}
-		}
-		incremental := s.IncrementFrom != nil
-		if incremental && (!s.PolarDBFullScanDelta || s.IncrementFromLSN == nil || s.BackupStartLSN == nil ||
-			s.IncrementFullName == nil || s.IncrementCount == nil || *s.IncrementCount < 1 || s.FilesMetadataDisabled || len(meta.Files) == 0) {
-			return nil, fmt.Errorf("unsupported or incomplete PolarDB delta metadata for %q", backup.Name)
-		}
-		if !incremental && (s.IncrementFromLSN != nil || s.IncrementCount != nil || s.IncrementFullName != nil || s.IncrementFromChkpNum != nil) {
-			return nil, fmt.Errorf("incomplete PolarDB delta metadata for %q", backup.Name)
+		if err = validatePolarRestoreLayer(backup.Name, &s, meta.Files, childName, child); err != nil {
+			return nil, err
 		}
 		plan := polarRestorePlan{name: backup.Name}
-		if incremental || wanted != nil {
-			plan.files = make(map[string]internal.BackupFileDescription)
-			for raw, desc := range meta.Files {
-				name, err := polarRestoreArchivePath(raw)
-				if err != nil {
-					return nil, err
-				}
-				if wanted == nil || wanted[name] {
-					plan.files[name] = desc
-				}
-			}
-			for name := range wanted {
-				if _, ok := plan.files[name]; !ok {
-					return nil, fmt.Errorf("PolarDB delta parent %q has no file %q", backup.Name, name)
-				}
+		if s.IncrementFrom != nil || wanted != nil {
+			if err = plan.selectFiles(meta.Files, wanted); err != nil {
+				return nil, err
 			}
 		}
 		plan.concurrent, plan.sequential, err = (FilesToExtractProviderImpl{}).Get(ctx, backup, nil, false)
@@ -84,22 +56,12 @@ func planPolarRestore(ctx context.Context, backup Backup) ([]polarRestorePlan, e
 			return nil, newPgControlNotFoundError()
 		}
 		plans = append(plans, plan)
-		if !incremental {
-			for _, desc := range plan.files {
-				if desc.IsIncremented || desc.IsSkipped {
-					return nil, fmt.Errorf("full PolarDB base contains inherited files")
-				}
-			}
-			return plans, nil
+		wanted, err = plan.inheritedFiles(s.IncrementFrom != nil)
+		if err != nil {
+			return nil, err
 		}
-		wanted = make(map[string]bool)
-		for name, desc := range plan.files {
-			if desc.IsSkipped && desc.IsIncremented {
-				return nil, fmt.Errorf("conflicting delta flags for %q", name)
-			}
-			if desc.IsSkipped || desc.IsIncremented {
-				wanted[name] = true
-			}
+		if s.IncrementFrom == nil {
+			return plans, nil
 		}
 		child, childName = &s, backup.Name
 		backup, err = NewBackupInStorage(ctx, backup.Folder, *s.IncrementFrom, backup.GetStorageName())
@@ -107,6 +69,74 @@ func planPolarRestore(ctx context.Context, backup Backup) ([]polarRestorePlan, e
 			return nil, err
 		}
 	}
+}
+
+func validatePolarRestoreLayer(name string, s *BackupSentinelDto, files internal.BackupFileList,
+	childName string, child *BackupSentinelDto) error {
+	if s.TablespaceSpec != nil && !s.TablespaceSpec.empty() {
+		return fmt.Errorf("streaming PolarDB restore does not yet support tablespaces")
+	}
+	if child != nil {
+		if err := validatePolarDeltaBase(name, *s, childName, child.PgVersion, child.SystemIdentifier, *child.BackupStartLSN); err != nil {
+			return err
+		}
+		if *child.IncrementFromLSN != *s.BackupStartLSN {
+			return fmt.Errorf("PolarDB delta base LSN mismatch")
+		}
+	}
+	return validatePolarRestoreMetadata(name, s, files)
+}
+
+func validatePolarRestoreMetadata(name string, s *BackupSentinelDto, files internal.BackupFileList) error {
+	if s.IncrementFrom == nil {
+		if s.IncrementFromLSN != nil || s.IncrementCount != nil || s.IncrementFullName != nil || s.IncrementFromChkpNum != nil {
+			return fmt.Errorf("incomplete PolarDB delta metadata for %q", name)
+		}
+		return nil
+	}
+	if !s.PolarDBFullScanDelta || s.IncrementFromLSN == nil || s.BackupStartLSN == nil ||
+		s.IncrementFullName == nil || s.IncrementCount == nil || *s.IncrementCount < 1 || s.FilesMetadataDisabled || len(files) == 0 {
+		return fmt.Errorf("unsupported or incomplete PolarDB delta metadata for %q", name)
+	}
+	return nil
+}
+
+func (p *polarRestorePlan) selectFiles(files internal.BackupFileList, wanted map[string]bool) error {
+	p.files = make(internal.BackupFileList)
+	for raw, desc := range files {
+		name, err := polarRestoreArchivePath(raw)
+		if err != nil {
+			return err
+		}
+		if wanted == nil || wanted[name] {
+			p.files[name] = desc
+		}
+	}
+	for name := range wanted {
+		if _, ok := p.files[name]; !ok {
+			return fmt.Errorf("PolarDB delta parent %q has no file %q", p.name, name)
+		}
+	}
+	return nil
+}
+
+// An empty, non-nil selection means no files are needed from the parent.
+// A nil selection would restore everything, including dropped files.
+func (p *polarRestorePlan) inheritedFiles(incremental bool) (map[string]bool, error) {
+	wanted := make(map[string]bool)
+	for name, desc := range p.files {
+		if !desc.IsIncremented && !desc.IsSkipped {
+			continue
+		}
+		if !incremental {
+			return nil, fmt.Errorf("full PolarDB base contains inherited files")
+		}
+		if desc.IsSkipped && desc.IsIncremented {
+			return nil, fmt.Errorf("conflicting delta flags for %q", name)
+		}
+		wanted[name] = true
+	}
+	return wanted, nil
 }
 
 func (p *polarDBRestoreInterpreter) checkRequiredFiles() error {
@@ -124,7 +154,7 @@ func (p *polarDBRestoreInterpreter) checkRequiredFiles() error {
 // Merge sequentially into a fresh temporary PFS file. This needs no local
 // staging or random-write SDK extension, and a tar retry is idempotent: blocks
 // supplied by the delta replace the same positions on every attempt.
-func (p *polarDBRestoreInterpreter) writeIncrement(name string, delta io.Reader, archiveSize int64) error {
+func (p *polarDBRestoreInterpreter) writeIncrement(ctx context.Context, name string, delta io.Reader, archiveSize int64) error {
 	var header [16]byte
 	if _, err := io.ReadFull(delta, header[:]); err != nil {
 		return err
@@ -157,16 +187,16 @@ func (p *polarDBRestoreInterpreter) writeIncrement(name string, delta io.Reader,
 		}
 		left -= n
 	}
-	base, err := p.fs.Open(p.ctx, path.Join(p.root, name))
+	base, err := p.fs.Open(ctx, path.Join(p.root, name))
 	if err != nil {
 		return fmt.Errorf("open PolarDB delta base %q: %w", name, err)
 	}
-	r := &polarMergePages{base: bufio.NewReaderSize(&polarRestoreReader{ctx: p.ctx, reader: base}, 1<<20),
+	r := &polarMergePages{base: bufio.NewReaderSize(newPolarRestoreReader(ctx, base), 1<<20),
 		delta: delta, blocks: blocks, remaining: int64(size)}
 	// Release the inherited file before replacing its name, including on SDKs
 	// that cannot replace an open inode. A close failure must prevent publish.
 	closeBase := sync.OnceValue(base.Close)
-	err = p.writeFile(name, r, int64(size), closeBase)
+	err = p.writeFile(ctx, name, r, int64(size), closeBase)
 	return errors.Join(err, closeBase())
 }
 
