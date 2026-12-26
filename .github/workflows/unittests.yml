@@ -40,6 +40,11 @@ jobs:
           USE_LZO: 1
           TEST_MODIFIER: -race
 
+      - name: Check PolarDB test harness without a live daemon
+        run: |
+          make polardb_e2e_runner_test
+          python3 -B docker/polardb_tests/scripts/test_delay_disconnect.py
+
       - name: Build and test native PFSD support without the C SDK
         env:
           CGO_ENABLED: "0"

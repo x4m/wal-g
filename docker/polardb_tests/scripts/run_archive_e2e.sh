@@ -8,6 +8,16 @@ set -Eeuo pipefail
 : "${POLAR_E2E_RESULTS_DIR:?}" "${POLAR_E2E_WORK_DIR:?}"
 command -v jq >/dev/null
 command -v timeout >/dev/null
+delay_disconnect=${POLAR_E2E_DELAY_DISCONNECT:-false}
+if [[ $delay_disconnect == true ]]; then
+  command -v python3 >/dev/null
+  [[ ${WALG_PFSD_SERVER_ADDR:-} == *.socket && ${WALG_PFSD_CONNECTIONS:-1} -ge 2 &&
+     ${WALG_PFSD_HOST_ID_MIN:-0} -gt 0 && ${WALG_PFS_HOST_ID:-1} -gt ${WALG_PFSD_HOST_ID_MIN:-0} ]] || {
+    echo 'delayed disconnect needs an explicit PFSD socket and at least two RW connections and host IDs' >&2
+    exit 2
+  }
+  proxy="$(dirname "${BASH_SOURCE[0]}")/delay_disconnect.py"
+fi
 for required in preflight digest archive_done reset_restore restore_pfs_data_path prepare_restore start_restore stop_restore; do
   [[ -x "$POLAR_E2E_HOOKS/$required" ]] || { echo "missing hook: $required" >&2; exit 2; }
 done
@@ -148,7 +158,13 @@ for ((round=1; round<=rounds; round++)); do
   hook reset_restore "$mode" "$restore_dir"
   root=$(hook restore_pfs_data_path "$mode")
   [[ $root == /*/* && $root != "$POLAR_SOURCE_PFS_DATA_PATH" ]]
-  WALG_POLARDB_PFS_DATA_PATH="$root" "$WALG_BIN" backup-fetch "$restore_dir" "${names[round-1]}" >"$POLAR_E2E_RESULTS_DIR/fetch-$round.log" 2>&1 &
+  fetch=("$WALG_BIN" backup-fetch "$restore_dir" "${names[round-1]}")
+  # Keep the earlier restores as controls. Only the last one loses the EOF.
+  if [[ $delay_disconnect == true && $round == "$rounds" ]]; then
+    fetch=(python3 "$proxy" "${fetch[@]}")
+  fi
+  fetch_log="$POLAR_E2E_RESULTS_DIR/fetch-$round.log"
+  WALG_POLARDB_PFS_DATA_PATH="$root" timeout -k 10 "${POLAR_E2E_FETCH_TIMEOUT:-$backup_timeout}" "${fetch[@]}" >"$fetch_log" 2>&1 &
   fetcher=$!
   staged=false
   # Observe throughout extraction: checking only after success would miss
@@ -163,7 +179,20 @@ for ((round=1; round<=rounds; round++)); do
     echo 'backup-fetch staged shared data on local disk' >&2
     exit 1
   }
-  grep -q 'restored directly through PFSD without local shared-data staging' "$POLAR_E2E_RESULTS_DIR/fetch-$round.log"
+  grep -q 'restored directly through PFSD without local shared-data staging' "$fetch_log"
+  if [[ $delay_disconnect == true ]]; then
+    if grep -q 'PFSD opened .* of .* connections' "$fetch_log"; then
+      echo "restore $round used a reduced connection pool" >&2
+      exit 1
+    fi
+    warning='PolarDB restore completed, but secondary PFSD disconnect timed out'
+    if [[ $round == "$rounds" ]]; then
+      grep -qF "$warning" "$fetch_log"
+    elif grep -qF "$warning" "$fetch_log"; then
+      echo "unexpected disconnect timeout in control restore $round" >&2
+      exit 1
+    fi
+  fi
   # prepare_restore MUST configure recovery_target_name and target_action=promote.
   hook prepare_restore "$mode" "$restore_dir"
   hook start_restore "$mode"
@@ -186,6 +215,9 @@ for ((round=1; round<=rounds; round++)); do
   }
   [[ $(hook digest "$mode" 'SELECT count(*) FROM walg_archive_e2e WHERE i=120001') == 0 ]]
   [[ $(hook digest "$mode" 'SELECT NOT pg_is_in_recovery()') == t ]]
+  if [[ -x "$POLAR_E2E_HOOKS/amcheck" ]]; then
+    hook amcheck "$mode" >"$POLAR_E2E_RESULTS_DIR/amcheck-$round.log" 2>&1
+  fi
   hook stop_restore "$mode"
 done
 echo "Automatic archive, $rounds backups (delta=${POLAR_E2E_DELTA:-false}), unchanged first backup, concurrent rejection and PITR passed"

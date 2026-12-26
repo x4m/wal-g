@@ -85,7 +85,7 @@ docker/polardb_tests/scripts/test_runner.sh
 
 ## Archive and backup safety regression
 
-`bash scripts/run_archive_e2e.sh` requires an already running disposable RW
+`make polardb_archive_e2e_test` (or `bash scripts/run_archive_e2e.sh`) requires an already running disposable RW
 source, an empty dedicated `WALG_FILE_PREFIX` repository, `jq`, `timeout`, and
 the same lifecycle hooks. Source `archive_command` must point at this exact
 repository. It uses `WALG_STOP_BACKUP_WAIT_FOR_ARCHIVE=true` and never pushes
@@ -96,6 +96,11 @@ WAL manually. In addition to the existing hooks:
 - Restore hooks must handle modes `archive_1` and `archive_2`, use fresh PFS
   roots, and configure `recovery_target_name=$POLAR_E2E_TARGET_NAME` with
   `recovery_target_action=promote` in `prepare_restore`.
+- Optional executable `amcheck mode` must run consistency checks against the
+  promoted node and exit nonzero on any failure. Its output is saved in
+  `amcheck-N.log`. For example, install the amcheck extension and run
+  `pg_amcheck --heapallindexed --parent-check --on-error-stop postgres`
+  with the host and port for that mode.
 
 The runner takes two backups with little WAL generation, writes during the
 second backup, and commits another change after each backup stops. It restores
@@ -109,6 +114,7 @@ fresh disposable paths for another run. Run separately with native and cgo
 binaries. This is a real-server test; the original runner self-test does not
 validate this additional archive lifecycle.
 
+`POLAR_E2E_FETCH_TIMEOUT` defaults to the backup timeout.
 `POLAR_E2E_BACKUP_TIMEOUT`, `POLAR_E2E_ARCHIVE_TIMEOUT` and
 `POLAR_E2E_RECOVERY_TIMEOUT` default to 300 seconds. After startup the runner
 waits for PITR promotion, not just hot-standby readiness, before comparing
@@ -130,6 +136,30 @@ native and cgo builds. A successful runner self-test is not a real PFSD E2E.
 The October 10 native/cgo chain, PITR and consistency-check results, including
 test-environment prerequisites, are recorded in
 [`docs/POLARDB_DELTA_VALIDATION.md`](../../docs/POLARDB_DELTA_VALIDATION.md).
+
+### Delayed PFSD disconnect
+
+On a disposable native socket fixture configured as above, reserve at least
+two consecutive host IDs for WAL-G, separate from the source, archiver and
+restored nodes. Example for a volume where IDs 26 through 29 are available:
+
+```console
+export WALG_PFSD_SERVER_ADDR=/var/run/pfsd-vdb.socket
+export WALG_PFS_HOST_ID=29 WALG_PFSD_HOST_ID_MIN=26 WALG_PFSD_CONNECTIONS=4
+export WALG_PFSD_TIMEOUT=5s WALG_DOWNLOAD_CONCURRENCY=10
+POLAR_E2E_DELTA=true POLAR_E2E_DELAY_DISCONNECT=true make polardb_archive_e2e_test
+```
+
+Only the last fetch runs through a Python 3.9+ Unix-socket proxy. It forwards
+the handshake and file descriptors to the real daemon, but withholds EOF
+from the second connection after PFSD has processed its disconnect. The
+test rejects reduced pools, unexpected control warnings, a missing timeout
+warning or a nonzero exit. The next writer must start, recover and match
+the reference digest. This tests a missing acknowledgement, not daemon
+failure or storage durability after a crash.
+
+CI checks the runner and the proxy (including fd passing and selective EOF)
+without a block device. The real-server test above is opt-in.
 
 ### Server-side archive-status fix
 

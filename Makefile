@@ -296,6 +296,7 @@ gp_integration_test: load_docker_common
 	docker compose build gp_tests
 	docker compose up --exit-code-from gp_tests gp_tests
 
+.PHONY: polardb_e2e_runner_test polardb_e2e_test polardb_archive_e2e_test
 polardb_e2e_runner_test:
 	docker/polardb_tests/scripts/test_runner.sh
 
@@ -303,6 +304,9 @@ polardb_e2e_runner_test:
 # docker/polardb_tests/README.md.
 polardb_e2e_test:
 	docker/polardb_tests/scripts/run_e2e.sh
+
+polardb_archive_e2e_test:
+	docker/polardb_tests/scripts/run_archive_e2e.sh
 
 cloudberry_build: gp_build
 
