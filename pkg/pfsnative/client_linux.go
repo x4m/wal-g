@@ -128,6 +128,10 @@ func Mount(ctx context.Context, cfg Config) (*Client, error) {
 		}
 	}
 
+	return mountLegacy(ctx, cfg)
+}
+
+func mountLegacy(ctx context.Context, cfg Config) (*Client, error) {
 	ctx, cancel := context.WithTimeout(ctx, cfg.Timeout)
 	defer cancel()
 	c := &Client{
@@ -159,46 +163,10 @@ func Mount(ctx context.Context, cfg Config) (*Client, error) {
 		return nil, fmt.Errorf("lock PFSD pidfile %q: %w", c.pidPath, err)
 	}
 
-	oldAckBytes := make([]byte, pageSize)
-	oldEpoch := uint32(0)
-	if n, readErr := f.ReadAt(oldAckBytes, pageSize); readErr == nil && n == pageSize {
-		oldAck, decodeErr := decodeMountAck(oldAckBytes)
-		if decodeErr != nil {
-			return nil, decodeErr
-		}
-		oldEpoch = oldAck.Epoch
-	} else if readErr != nil && !errors.Is(readErr, io.EOF) {
-		return nil, fmt.Errorf("read old PFSD mount acknowledgement: %w", readErr)
-	}
-
-	req, err := encodeMountRequest(mountRequest{
-		Cluster: cfg.Cluster, PBD: cfg.PBD, HostID: int32(cfg.HostID),
-		Flags: int32(cfg.Flags), Epoch: oldEpoch + 1,
-	})
+	ack, err := requestLegacyMount(ctx, f, cfg)
 	if err != nil {
 		return nil, err
 	}
-	if n, writeErr := f.WriteAt(req, 0); writeErr != nil || n != len(req) {
-		return nil, writeFailure("write PFSD mount request", n, len(req), writeErr)
-	}
-	if err = f.Chmod(0o666); err != nil {
-		return nil, fmt.Errorf("signal PFSD mount request: %w", err)
-	}
-
-	ack, err := waitMountAck(ctx, f, oldEpoch+1)
-	if err != nil {
-		return nil, err
-	}
-	if ack.Version != protocolVersion {
-		return nil, fmt.Errorf("unsupported PFSD protocol version: got %d, want %d", ack.Version, protocolVersion)
-	}
-	if ack.Error != 0 {
-		return nil, &DaemonError{Code: ack.Error, Message: ack.Message}
-	}
-	if ack.ConnectID < 0 || ack.MountID < 0 {
-		return nil, fmt.Errorf("invalid PFSD mount acknowledgement: connection=%d mount=%d", ack.ConnectID, ack.MountID)
-	}
-
 	c.ack = ack
 	if c.metaLock != nil {
 		_ = c.metaLock.Close()
@@ -220,6 +188,49 @@ func Mount(ctx context.Context, cfg Config) (*Client, error) {
 	}
 	ok = true
 	return c, nil
+}
+
+func requestLegacyMount(ctx context.Context, f *os.File, cfg Config) (mountAck, error) {
+	oldAckBytes := make([]byte, pageSize)
+	oldEpoch := uint32(0)
+	if n, readErr := f.ReadAt(oldAckBytes, pageSize); readErr == nil && n == pageSize {
+		oldAck, decodeErr := decodeMountAck(oldAckBytes)
+		if decodeErr != nil {
+			return mountAck{}, decodeErr
+		}
+		oldEpoch = oldAck.Epoch
+	} else if readErr != nil && !errors.Is(readErr, io.EOF) {
+		return mountAck{}, fmt.Errorf("read old PFSD mount acknowledgement: %w", readErr)
+	}
+
+	req, err := encodeMountRequest(mountRequest{
+		Cluster: cfg.Cluster, PBD: cfg.PBD, HostID: int32(cfg.HostID),
+		Flags: int32(cfg.Flags), Epoch: oldEpoch + 1,
+	})
+	if err != nil {
+		return mountAck{}, err
+	}
+	if n, writeErr := f.WriteAt(req, 0); writeErr != nil || n != len(req) {
+		return mountAck{}, writeFailure("write PFSD mount request", n, len(req), writeErr)
+	}
+	if err = f.Chmod(0o666); err != nil {
+		return mountAck{}, fmt.Errorf("signal PFSD mount request: %w", err)
+	}
+
+	ack, err := waitMountAck(ctx, f, oldEpoch+1)
+	if err != nil {
+		return mountAck{}, err
+	}
+	if ack.Version != protocolVersion {
+		return mountAck{}, fmt.Errorf("unsupported PFSD protocol version: got %d, want %d", ack.Version, protocolVersion)
+	}
+	if ack.Error != 0 {
+		return mountAck{}, &DaemonError{Code: ack.Error, Message: ack.Message}
+	}
+	if ack.ConnectID < 0 || ack.MountID < 0 {
+		return mountAck{}, fmt.Errorf("invalid PFSD mount acknowledgement: connection=%d mount=%d", ack.ConnectID, ack.MountID)
+	}
+	return ack, nil
 }
 
 type DaemonError struct {
@@ -299,26 +310,28 @@ func (c *Client) close(ctx context.Context, signalUnmount, wait bool) error {
 	}
 	c.pidFile = nil
 	if wait {
-		ticker := time.NewTicker(time.Millisecond)
-		defer ticker.Stop()
-		for {
-			_, err := os.Stat(c.pidPath)
-			if errors.Is(err, os.ErrNotExist) {
-				break
-			}
-			if err != nil {
-				errs = append(errs, fmt.Errorf("wait for PFSD unmount: %w", err))
-				break
-			}
-			select {
-			case <-ctx.Done():
-				errs = append(errs, fmt.Errorf("wait for PFSD unmount: %w", ctx.Err()))
-				return errors.Join(errs...)
-			case <-ticker.C:
-			}
-		}
+		errs = append(errs, c.waitForUnmount(ctx))
 	}
 	return errors.Join(errs...)
+}
+
+func (c *Client) waitForUnmount(ctx context.Context) error {
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	for {
+		_, err := os.Stat(c.pidPath)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("wait for PFSD unmount: %w", err)
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("wait for PFSD unmount: %w", ctx.Err())
+		case <-ticker.C:
+		}
+	}
 }
 
 func (c *Client) acquireMountLocks(ctx context.Context, pbd string, hostID int) error {

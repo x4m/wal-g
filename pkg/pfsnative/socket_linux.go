@@ -80,41 +80,9 @@ func newSocketTransport(ctx context.Context, cfg Config, socketPath string) (_ *
 		}
 	}()
 
-	for {
-		typ, msg, fds, err := t.readMessage(ctx)
-		if err != nil {
-			return nil, fmt.Errorf("receive PFSD queues: %w", err)
-		}
-		if typ != socketRegisterQueues {
-			closeFDs(fds)
-			return nil, fmt.Errorf("unexpected PFSD handshake message %d", typ)
-		}
-		descs, last, err := decodeBufferMessage(msg)
-		if err != nil {
-			closeFDs(fds)
-			return nil, err
-		}
-		if len(descs) != len(fds) {
-			closeFDs(fds)
-			return nil, fmt.Errorf("PFSD sent %d queue descriptors and %d file descriptors", len(descs), len(fds))
-		}
-		for i, desc := range descs {
-			mapping, err := mapFD(fds[i], desc.size)
-			if err != nil {
-				closeFDs(fds[i:])
-				return nil, fmt.Errorf("map PFSD queue %d: %w", desc.id, err)
-			}
-			_ = unix.Close(fds[i])
-			t.queues = append(t.queues, mapping)
-		}
-		if last {
-			break
-		}
+	if err := t.receiveQueues(ctx); err != nil {
+		return nil, err
 	}
-	if len(t.queues) == 0 {
-		return nil, errors.New("PFSD supplied no request queues")
-	}
-
 	if err := t.writeMessage(ctx, encodeClientHello(cfg), nil); err != nil {
 		return nil, err
 	}
@@ -152,6 +120,44 @@ func newSocketTransport(ctx context.Context, cfg Config, socketPath string) (_ *
 		return nil, fmt.Errorf("unexpected PFSD buffer acknowledgement %d", typ)
 	}
 	return t, nil
+}
+
+func (t *socketTransport) receiveQueues(ctx context.Context) error {
+	for {
+		typ, msg, fds, err := t.readMessage(ctx)
+		if err != nil {
+			return fmt.Errorf("receive PFSD queues: %w", err)
+		}
+		if typ != socketRegisterQueues {
+			closeFDs(fds)
+			return fmt.Errorf("unexpected PFSD handshake message %d", typ)
+		}
+		descs, last, err := decodeBufferMessage(msg)
+		if err != nil {
+			closeFDs(fds)
+			return err
+		}
+		if len(descs) != len(fds) {
+			closeFDs(fds)
+			return fmt.Errorf("PFSD sent %d queue descriptors and %d file descriptors", len(descs), len(fds))
+		}
+		for i, desc := range descs {
+			mapping, err := mapFD(fds[i], desc.size)
+			if err != nil {
+				closeFDs(fds[i:])
+				return fmt.Errorf("map PFSD queue %d: %w", desc.id, err)
+			}
+			_ = unix.Close(fds[i])
+			t.queues = append(t.queues, mapping)
+		}
+		if last {
+			break
+		}
+	}
+	if len(t.queues) == 0 {
+		return errors.New("PFSD supplied no request queues")
+	}
+	return nil
 }
 
 type bufferDesc struct{ id, size uint64 }
@@ -300,7 +306,8 @@ func enqueue(ctx context.Context, q, value []byte) error {
 	event := (*uint64)(unsafe.Pointer(&slot[queueSlotEmptyOffset]))
 	prev := atomic.AddUint64(event, uint64(1)<<32) - (uint64(1) << 32)
 	if uint32(prev) != 0 {
-		_, _, _ = syscall.Syscall6(syscall.SYS_FUTEX, uintptr(unsafe.Pointer(&slot[queueSlotEmptyOffset+4])), futexWakeBitset, ^uintptr(0)>>1, 0, 0, ^uintptr(0))
+		_, _, _ = syscall.Syscall6(syscall.SYS_FUTEX, uintptr(unsafe.Pointer(&slot[queueSlotEmptyOffset+4])),
+			futexWakeBitset, ^uintptr(0)>>1, 0, 0, ^uintptr(0))
 	}
 	return nil
 }
@@ -317,7 +324,7 @@ func (t *socketTransport) readMessage(ctx context.Context) (uint32, []byte, []in
 			return 0, nil, nil, err
 		}
 		if n == 0 {
-			return 0, nil, nil, ioEOF
+			return 0, nil, nil, errSocketClosed
 		}
 		t.readBuf = append(t.readBuf, buf[:n]...)
 		msgs, err := unix.ParseSocketControlMessage(oob[:oobn])
@@ -343,7 +350,7 @@ func (t *socketTransport) readMessage(ctx context.Context) (uint32, []byte, []in
 	return binary.LittleEndian.Uint32(msg), msg, fds, nil
 }
 
-var ioEOF = errors.New("PFSD socket closed")
+var errSocketClosed = errors.New("PFSD socket closed")
 
 func (t *socketTransport) writeMessage(ctx context.Context, b []byte, fds []int) error {
 	if err := ctx.Err(); err != nil {
