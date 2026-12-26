@@ -60,7 +60,14 @@ func (f *nativePolarDBRestoreFS) Rename(ctx context.Context, from, to string) er
 func (f *nativePolarDBRestoreFS) Remove(ctx context.Context, name string) error {
 	return f.client.Remove(ctx, name)
 }
-func (f *nativePolarDBRestoreFS) Close() error { return f.client.Close() }
+func (f *nativePolarDBRestoreFS) Close() error {
+	err := f.client.Close()
+	// Match only a standalone timeout. An additional close failure is fatal.
+	if err == pfsnative.ErrDisconnectTimeout {
+		return errPolarDisconnectTimeout
+	}
+	return err
+}
 
 type nativePolarRestoreWriter struct {
 	io.Closer

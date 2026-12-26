@@ -21,6 +21,8 @@ import (
 const polarRestoreTemporaryDir = ".wal-g-restore"
 const polarRestoreControl = ".wal-g-pg_control"
 
+var errPolarDisconnectTimeout = errors.New("secondary PFSD disconnect timed out")
+
 // Coalesce short decompressor reads up to the native PFSD payload limit.
 const polarRestoreWriteBufferSize = 4 << 20
 
@@ -65,7 +67,20 @@ func fetchPolarDBBackup(ctx context.Context, backup Backup, pgData, root string,
 	interpreter := newPolarDBRestoreInterpreter(fs, root, pgData)
 	// The generic extractor may return on cancellation before its workers.
 	// Drain active writers and refuse late callbacks before unmounting PFSD.
-	defer func() { interpreter.stop(); err = errors.Join(err, fs.Close()) }()
+	defer func() {
+		interpreter.stop()
+		closeErr := fs.Close()
+		if err == nil && closeErr == errPolarDisconnectTimeout {
+			// pg_control was already published. Peer EOF orders lease handoff;
+			// it does not acknowledge the data or metadata writes.
+			tracelog.WarningLogger.Printf("PolarDB restore completed, but %v; the next writer may have to wait for lease expiry", closeErr)
+		} else {
+			err = errors.Join(err, closeErr)
+		}
+		if err == nil {
+			tracelog.InfoLogger.Println("PolarDB backup restored directly through PFSD without local shared-data staging")
+		}
+	}()
 	// Exclusive directory creation also arbitrates simultaneous restores that
 	// both observed an empty root. A failed restore keeps this claim in place.
 	if err = fs.Mkdir(ctx, path.Join(root, polarRestoreTemporaryDir)); err != nil {
@@ -96,11 +111,7 @@ func fetchPolarDBBackup(ctx context.Context, backup Backup, pgData, root string,
 		}
 	}
 	interpreter.stop()
-	if err = interpreter.finish(ctx); err != nil {
-		return err
-	}
-	tracelog.InfoLogger.Println("PolarDB backup restored directly through PFSD without local shared-data staging")
-	return nil
+	return interpreter.finish(ctx)
 }
 
 func polarRestoreRoot(root string) (string, error) {
